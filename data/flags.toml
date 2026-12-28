@@ -64,6 +64,9 @@ ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4
 ple-delay-us.flag = {value = "U", type = "f64", default = 0.0, models = ["qwen4exp"], by_hand = true}
 ple-delay-us.help = "fault injection: each row read completes no earlier than U us"
 ple-delay-us.doc = {binary = "engine", default = "0", text = "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."}
+ple-gguf.flag = {value = "PATH", type = "string", default = "", models = ["qwen4exp"], by_hand = true}
+ple-gguf.help = "external GGUF holding per_layer_token_embd.weight (overrides BASALT_PLE_GGUF and the pack's own table)"
+ple-gguf.doc = {type = "file", default = "none", text = "Qwen4-35B-A3B. External GGUF containing `per_layer_token_embd.weight` (e.g. a standalone Q8_0 table shard). Overrides `BASALT_PLE_GGUF` and the pack's own bundled n-gram table."}
 kv.flag = {value = "FORMAT", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5", "museglimmer"]}
 kv.help = [
   {usage = "--kv fp16|int8", text = "KV storage: int8 codes + fp16 scale per 64 values, half the\nVRAM; default fp16"},

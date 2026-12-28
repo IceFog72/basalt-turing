@@ -76,6 +76,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);
+#if !defined(BASALT_TURING)
     } else if (mode == 1 && n_q == 1 && cap >= 8192) {   // the draft layer's wide window (verify's cap is a few thousand cells)
         a.chunk = 0;
         a.n_chunks = max_draft_chunks(cap);
@@ -89,6 +90,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
             done[dev].store(true, std::memory_order_release);
         }
         launch_pdl(draft_attn_chunk, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
+#endif
     } else if (mode == 1 && G == 8) {
         a.n_rows = (int) n_q;
         verify_attn_launch<false>(a, (int) n_q, st, merge_after);

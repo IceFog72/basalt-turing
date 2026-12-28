@@ -24,6 +24,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "hc_fp8_mix_internal.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -200,11 +203,59 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     launch_stream_up(r, mode, s, stream, false);
 }
 
+#if defined(BASALT_TURING)
+// Turing (sm_75, no TMA / FP8 MMA): compute down_small's raw K-segment partials directly with exact E4M3 -> f16 -> f32
+// decoding (cvt_rn_f16x2_e4m3x2 is exact for every finite E4M3 value including subnormals) and FP32 accumulation.
+template <class Sg>
+__global__ __launch_bounds__(256) void turing_down_partials(const std::uint8_t* __restrict__ codes,
+                                                             const std::uint8_t* __restrict__ wcodes, float* partials,
+                                                             int m) {
+    constexpr int SK = Sg::kSegmentK;   // 512
+    static_assert(SK == 32 * 16, "a lane takes 16 bytes of the segment");
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int part = blockIdx.x % Sg::kSegmentPartitions, row = blockIdx.x / Sg::kSegmentPartitions * 8 + w;
+    const uint4 wq = __ldg(reinterpret_cast<const uint4*>(wcodes + (std::size_t) row * Sg::kTotal + part * SK + lane * 16));
+    const unsigned ww[4] = {wq.x, wq.y, wq.z, wq.w};
+    float wv[16];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t h0 = ::basalt::turing::cvt_rn_f16x2_e4m3x2(ww[i] & 0xffffu);
+        const uint32_t h1 = ::basalt::turing::cvt_rn_f16x2_e4m3x2((ww[i] >> 16) & 0xffffu);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+        wv[4 * i + 0] = f0.x; wv[4 * i + 1] = f0.y; wv[4 * i + 2] = f1.x; wv[4 * i + 3] = f1.y;
+    }
+    for (int t = 0; t < m; ++t) {
+        const uint4 xq = __ldg(reinterpret_cast<const uint4*>(codes + (std::size_t) t * Sg::kTotal + part * SK + lane * 16));
+        const unsigned xw[4] = {xq.x, xq.y, xq.z, xq.w};
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t h0 = ::basalt::turing::cvt_rn_f16x2_e4m3x2(xw[i] & 0xffffu);
+            const uint32_t h1 = ::basalt::turing::cvt_rn_f16x2_e4m3x2((xw[i] >> 16) & 0xffffu);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+            a = fmaf(wv[4 * i + 0], f0.x, a);
+            a = fmaf(wv[4 * i + 1], f0.y, a);
+            a = fmaf(wv[4 * i + 2], f1.x, a);
+            a = fmaf(wv[4 * i + 3], f1.y, a);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0) partials[((std::size_t) t * Sg::kSegmentPartitions + part) * Sg::kRank + row] = a;
+    }
+}
+#endif
+
 // `dependent`: down_small starts during the combine (its weight tiles load while the combine runs); otherwise it is a
 // plain launch after it
 template <class Sg, int T, int Stages, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
+#if defined(BASALT_TURING)
+    (void) dependent;
+    turing_down_partials<Sg><<<G::kRank / 8 * Sg::kSegmentPartitions, 256, 0, stream>>>(s.codes, r.down.codes, s.partials, m);
+#else
     using D = SmallDownSchedule<Sg, T, Stages>;
     const auto launch_down = [&]<bool CompactX>() {
         constexpr int ActRows = CompactX ? 8 : D::kBlockTokens;
@@ -227,6 +278,7 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     } else {
         launch_down.template operator()<false>();
     }
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
@@ -341,10 +393,15 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+#if defined(BASALT_TURING)
+    // sm_75 lacks TMA and exceeds 64 KiB dynamic smem in combine_stream_down: run every width on the encoded route.
+    launch_encoded(r, mode, s, stream, false);
+#else
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -358,10 +415,15 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
     if (!prepare_read(a, r, mode)) return false;
     r.xq = nullptr;   // read_on leaves a.xq untouched for unfused parity checks
     const Scratch s = scratch();
+#if defined(BASALT_TURING)
+    (void) route;
+    launch_encoded(r, mode, s, stream, false);
+#else
     if (route == Route::Stream)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, route == Route::Encoded);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }

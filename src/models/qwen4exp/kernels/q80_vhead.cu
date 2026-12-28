@@ -8,6 +8,9 @@
 #include "basalt/kernels/q80p.cuh"
 #include "smem_opt_in.cuh"
 #include "basalt/kernels/q80p_dot.cuh"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -244,9 +247,16 @@ constexpr size_t kWideSmem = (size_t) MT * 16 * (kTileStride<NB> + 4 * NB);   //
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+    const int ai[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int bi[2] = {(int) b0, (int) b1};
+    ::basalt::turing::mma_16832_s32_s8(d, ai, bi);
+#endif
 }
 
 // x is the launch before's output: plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.
@@ -367,8 +377,13 @@ void launch_wide_tiles(const void* w, const void* x, float* y, int n_out, int nc
 // that warp reduces. With more column groups, share the activation fragments across two tiles.
 template <int NB>
 void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s) {
+#if defined(BASALT_TURING)
+    // sm_75 dynamic smem limit is 64 KiB; MT=2 needs ~72 KiB at NB=64.
+    launch_wide_tiles<NB, 1>(w, x, y, n_out, ncols, s);
+#else
     if (ncols <= 8) launch_wide_tiles<NB, 1>(w, x, y, n_out, ncols, s);
     else launch_wide_tiles<NB, 2>(w, x, y, n_out, ncols, s);
+#endif
 }
 
 // ---- the screen

@@ -25,6 +25,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "resident_plan.cuh"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>

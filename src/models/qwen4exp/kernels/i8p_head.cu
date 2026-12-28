@@ -13,6 +13,9 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include "smem_opt_in.cuh"
 #include "basalt/log.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -56,42 +59,76 @@ __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint64_t p;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return p;
+#else
+    return 0ull;
+#endif
 }
 
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
+#else
+    (void) b; (void) n;
+#endif
 }
 
 __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("{\n.reg .pred done;\nwait_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
                  "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
                  : "memory");
+#else
+    (void) b; (void) phase;
+#endif
 }
 
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
+#else
+    (void) b;
+#endif
 }
 
 __device__ __forceinline__ void bar_expect_arrive(uint64_t* b, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+#else
+    (void) b; (void) bytes;
+#endif
 }
 
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+}
 
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
+#else
+    (void) dst; (void) src; (void) bytes; (void) b; (void) pol;
+#endif
 }
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    const int ai[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int bi[2] = {(int) b0, (int) b1};
+    ::basalt::turing::mma_16832_s32_s8(c, ai, bi);
+#endif
 }
 
 // lane L's blocks of row `row` (L and L + 32): contiguous 1536 B hi6 + 512 B low per row
@@ -291,7 +328,9 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_screen_kernel(const uint8_t* __r
             bar_init(full + s, 1);
             bar_init(empty + s, kTcCW);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     const uint64_t pol = evict_first_policy();
@@ -482,7 +521,9 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_exact_kernel(const uint8_t* __re
             bar_init(full + s, 1);
             bar_init(empty + s, kTcCW);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     const uint64_t pol = evict_first_policy();
@@ -735,7 +776,14 @@ void need(bool ok, const char* who, int n_in, int n_out, int ncols) {
 
 }  // namespace
 
-bool i8p_supported(int n_in) { return n_in == i8p::kIn; }
+bool i8p_supported(int n_in) {
+#if defined(BASALT_TURING)
+    (void) n_in;
+    return false;   // i8p screen/exact require Hopper TMA + 88 KiB dynamic smem (> 64 KiB on sm_75)
+#else
+    return n_in == i8p::kIn;
+#endif
+}
 
 void i8p_pack(void* plane, int n_in, int64_t n, void* stream) {
     need(i8p_supported(n_in) && n >= 0 && n % i8p::kSuperRows == 0, "i8p_pack", n_in, (int) n, 0);

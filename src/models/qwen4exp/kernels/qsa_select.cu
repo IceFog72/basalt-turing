@@ -7,6 +7,9 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "smem_opt_in.cuh"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda_runtime.h>
 

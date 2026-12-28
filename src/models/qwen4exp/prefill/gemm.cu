@@ -31,6 +31,9 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "ple_warm.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 
 namespace basalt::prefill {
@@ -60,8 +63,12 @@ constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
 constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#else
+    ::basalt::turing::cp_async_16_z(smem, gmem, valid ? 16 : 0);
+#endif
 }
 __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -71,6 +78,7 @@ __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
 }
 template <bool F16>
 __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (F16)
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                      "{%0,%1,%2,%3};\n"
@@ -81,6 +89,24 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
                      "{%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    if constexpr (F16)
+        ::basalt::turing::mma_16816_f32_f16(d, a, b0, b1);
+    else
+        ::basalt::turing::mma_16816_f32_bf16(d, a, b0, b1);
+#endif
+}
+__device__ __forceinline__ void th_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void th_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#else
+    ::basalt::turing::cp_async_wait_group<N>();
+#endif
 }
 // up to three weight matrices over the same X in one launch: segment s covers x-tiles [tile0[s], tile0[s + 1])
 struct ThinSegs {
@@ -118,21 +144,21 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
             const bool ok = n0 + row < N;
             th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
+        th_commit();
     };
     const int wm = warp >> 1, wn = warp & 1;   // the warp's 32 tokens and 32 rows of the block
     float acc[2][4][4] = {};
 #pragma unroll
     for (int s = 0; s < TH_ST - 1; ++s) {
         if (s < KT) load(s, s);
-        else asm volatile("cp.async.commit_group;\n" ::);
+        else th_commit();
     }
 #pragma unroll 1
     for (int kt = 0; kt < KT; ++kt) {
-        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
+        th_wait<TH_ST - 2>();
         __syncthreads();
         if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
-        else asm volatile("cp.async.commit_group;\n" ::);
+        else th_commit();
         const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
         const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
 #pragma unroll
@@ -651,7 +677,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
+#if defined(BASALT_TURING)
+    // sm_75 has no native BF16 tensor cores: keep BF16 on cuBLAS so whole and sliced reductions share FP32 accuracy.
+    if (type == CUDA_R_16F && thin_fits(X, W, N, K, beta)) {
+#else
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
+#endif
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
     }

@@ -447,8 +447,12 @@ struct VSmem4Direct {
 };
 
 __device__ __forceinline__ void cp_async16_ca_zfill(void* dst, const void* src, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+#else
+    *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
     const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
@@ -702,9 +706,13 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
 }
 
 // The launch shapes (a row's arithmetic is the same in each): a one-row call takes one row a block with six helper warps
-// and all four tiles of a span staged at once; a wider call two rows a block (one sequence's whole-prefix rows share
-// the tiles), one tile staged ahead.
+// and all four tiles of a span staged at once (one on Turing sm_75 to stay within the 64 KiB shared-memory limit); a
+// wider call two rows a block (one sequence's whole-prefix rows share the tiles), one tile staged ahead.
+#if defined(BASALT_TURING)
+constexpr int VNW_ONE = 8, VSTG_ONE = 1;
+#else
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
+#endif
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);

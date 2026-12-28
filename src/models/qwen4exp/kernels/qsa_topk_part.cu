@@ -14,6 +14,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>

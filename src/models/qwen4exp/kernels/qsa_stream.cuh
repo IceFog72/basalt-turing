@@ -69,15 +69,26 @@ __device__ inline unsigned bottom(int b){return b?unsigned(Base+b)<<16:0u;}
 static_assert(sizeof(State)==16 && Cap==Sample && Stripes*32==1024);
 
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+#else
+    return ::basalt::turing::cvt_rn_bf16x2_f32(hi, lo);
+#endif
 }
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    float cf[4] = {c[0], c[1], c[2], c[3]};
+    const uint32_t af[4] = {a[0], a[1], a[2], a[3]};
+    ::basalt::turing::mma_16816_f32_bf16(cf, af, b0, b1);
+    c[0] = cf[0]; c[1] = cf[1]; c[2] = cf[2]; c[3] = cf[3];
+#endif
 }
 
 enum Pass { Pilot, Stream, Replay };

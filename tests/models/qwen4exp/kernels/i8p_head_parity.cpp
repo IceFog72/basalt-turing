@@ -259,6 +259,10 @@ int main(int argc, char** argv) {
         std::printf("i8p_head_parity: no CUDA device, skipped\n");
         return 77;
     }
+    if (!i8p_supported(K)) {
+        std::printf("i8p_head_parity: i8p head requires Hopper TMA + 88 KiB smem; skipped on this device\n");
+        return 0;
+    }
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     float *x, *y, *yr;

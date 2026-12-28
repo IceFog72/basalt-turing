@@ -128,8 +128,26 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    (void) c0; (void) c1; (void) c2; (void) c3; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
-    asm volatile("trap;");
+    // Every finite E4M3 value is exact in FP16 (max 448, min subnormal 2^-9): split each 4-byte E4M3 word into
+    // two exact f16x2 halves (k+0,1 and k+2,3) and run 2x mma_16816_f32_f16 (4x native m16n8k8, zero shuffles).
+    float cf[4] = {c0, c1, c2, c3};
+    const uint32_t a_lo[4] = {
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a0 & 0xffffu),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a1 & 0xffffu),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a2 & 0xffffu),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a3 & 0xffffu),
+    };
+    const uint32_t a_hi[4] = {
+        basalt::turing::cvt_rn_f16x2_e4m3x2((a0 >> 16) & 0xffffu),
+        basalt::turing::cvt_rn_f16x2_e4m3x2((a1 >> 16) & 0xffffu),
+        basalt::turing::cvt_rn_f16x2_e4m3x2((a2 >> 16) & 0xffffu),
+        basalt::turing::cvt_rn_f16x2_e4m3x2((a3 >> 16) & 0xffffu),
+    };
+    basalt::turing::mma_16816_f32_f16(cf, a_lo, basalt::turing::cvt_rn_f16x2_e4m3x2(b0 & 0xffffu),
+                                      basalt::turing::cvt_rn_f16x2_e4m3x2(b1 & 0xffffu));
+    basalt::turing::mma_16816_f32_f16(cf, a_hi, basalt::turing::cvt_rn_f16x2_e4m3x2((b0 >> 16) & 0xffffu),
+                                      basalt::turing::cvt_rn_f16x2_e4m3x2((b1 >> 16) & 0xffffu));
+    c0 = cf[0]; c1 = cf[1]; c2 = cf[2]; c3 = cf[3];
 #else
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
@@ -425,10 +443,18 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-__device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
+__device__ __forceinline__ void trigger_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 
 // Call on every consumer control path before its first access to producer-dependent data.
-__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void wait_for_dependencies() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

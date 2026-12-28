@@ -36,6 +36,9 @@
 #include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/throw.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -73,11 +76,18 @@ __device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&
 // row, 4 lanes a block (dp4a, then a butterfly: the integer dot is exact in any order), 8 blocks a step. More: a block of
 // 64 rows x 64 columns on int8 tensor cores (one mma.m16n8k32 a block per 16 x 8 tile), K staged through shared memory
 // 4 blocks (one of each chain) a step. K a multiple of 256.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+    const int ai[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int bi[2] = {(int) b0, (int) b1};
+    ::basalt::turing::mma_16832_s32_s8(d, ai, bi);
+#endif
 }
 __device__ __forceinline__ void qc_copy16(void* dst, const void* src) { ptx::cp_async_ca_16(dst, src); }
 __device__ __forceinline__ void qc_copy8(void* dst, const void* src) { ptx::cp_async_ca_8(dst, src); }
@@ -105,7 +115,7 @@ template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> 
 
 template<int CT, int CG, int RW, int MT, class W>   // W: Q8Planes or Q8PlanesSegs
 __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));

@@ -12,6 +12,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/stamps.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cooperative_groups.h>
 #include <cuda.h>

@@ -75,21 +75,39 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
 }
 template <int BYTES>
 __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned sa = smem_addr(smem);
     if constexpr (BYTES == 16) {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 8 : 0));
     }
+#else
+    if constexpr (BYTES == 16) {
+        *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        *reinterpret_cast<uint2*>(smem) = valid ? *reinterpret_cast<const uint2*>(gmem) : make_uint2(0u, 0u);
+    }
+#endif
 }
 __device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
+#endif
 }
 __device__ __forceinline__ void cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group 1;\n" ::);
+#else
+    __threadfence_block();
+#endif
 }
 __device__ __forceinline__ void cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group 0;\n" ::);
+#else
+    __threadfence_block();
+#endif
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;

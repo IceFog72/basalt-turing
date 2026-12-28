@@ -12,6 +12,7 @@
 "  --ple-row-cache N    bounded cache of fetched n-gram rows (default 1048576; 0 = off)\n"
 "  --ple-inflight N     outstanding SSD reads (default 256)\n"
 "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
+"  --ple-gguf PATH      external GGUF holding per_layer_token_embd.weight (overrides BASALT_PLE_GGUF and the pack's own table)\n"
 "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"
 "                       VRAM; default fp16\n"
 "  --kv nvfp4           4-bit K/V: E2M1 codes + an E4M3 scale per 16 values, K after a Hadamard\n"

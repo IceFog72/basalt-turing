@@ -41,8 +41,15 @@ int vision(Context& context) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (has_ple) {
+        // Precedence: --ple-gguf > BASALT_PLE_GGUF > o.model (external GGUF holding per_layer_token_embd.weight).
+        const char* ple_env = std::getenv("BASALT_PLE_GGUF");
+        const char* ple_src = !o.ple_gguf.empty() ? "--ple-gguf" : "BASALT_PLE_GGUF";
+        const std::string ple_path = !o.ple_gguf.empty() ? o.ple_gguf
+                                   : (ple_env != nullptr && *ple_env != 0 ? std::string(ple_env) : o.model);
+        if (ple_path != o.model)
+            basalt::log::warn("basalt generate", "n-gram table from %s (%s)", ple_path.c_str(), ple_src);
         if (!o.ple_io_given && basalt::core::current_device_integrated()) {
-            const uint64_t table_b = basalt::kernels::PleTable::table_bytes(o.model);
+            const uint64_t table_b = basalt::kernels::PleTable::table_bytes(ple_path);
             size_t own_free = 0, own_total = 0;
             if (!basalt::core::nvml_device_memory(own_free, own_total)) own_free = 0;
             AutoPleInputs ap;
@@ -76,13 +83,13 @@ int vision(Context& context) {
             pio.keepalive_window_s = 60.0;
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.model, err, pio)) {
+        if (!ple_table.open(ple_path, err, pio)) {
             return fatal_start_error(err);
         }
         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
         if ((int64_t) ple_table.head_dim() * basalt::kernels::PLE_N_HEADS != g.n_embd) {
             basalt::log::error("basalt generate", "%s: the n-gram table's rows are %d wide; the model's hidden size %lld needs %lld",
-                               o.model.c_str(), ple_table.head_dim(), (long long) g.n_embd,
+                               ple_path.c_str(), ple_table.head_dim(), (long long) g.n_embd,
                                (long long) (g.n_embd / basalt::kernels::PLE_N_HEADS));
             return 1;
         }
@@ -90,11 +97,11 @@ int vision(Context& context) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
+            if (basalt::platform::disk_rotational(ple_path, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
-                                     "recommended", o.model.c_str(), dev.c_str());
+                                     "recommended", ple_path.c_str(), dev.c_str());
         }
         if (pio.keepalive_ms > 0)
             basalt::log::info("basalt generate", "the SSD is kept awake while rows are read: one page of the table after "
