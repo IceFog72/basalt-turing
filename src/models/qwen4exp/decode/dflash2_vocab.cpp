@@ -1,6 +1,8 @@
 // src/models/qwen4exp/decode/dflash2_vocab.cpp - the block drafter's vocabulary list and its context rows (dflash2_vocab.hpp).
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 
+#include <cctype>
+
 namespace basalt::core {
 
 int64_t dflash2_list_base(const int32_t* ids, int64_t n, int64_t n_vocab, int top_k, std::string& why) {
@@ -91,10 +93,94 @@ std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n_vocab)
     return "";
 }
 
+namespace {
+
+bool is_txt_path(const std::string& path) {
+    if (path.size() < 4) return false;
+    const size_t n = path.size();
+    return path[n - 4] == '.' &&
+           std::tolower((unsigned char) path[n - 3]) == 't' &&
+           std::tolower((unsigned char) path[n - 2]) == 'x' &&
+           std::tolower((unsigned char) path[n - 1]) == 't';
+}
+
+bool parse_decimal(const std::string& w, long& v) {
+    if (w.empty() || w.size() > 9) return false;
+    v = 0;
+    for (const char ch : w) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10 + (ch - '0');
+    }
+    return true;
+}
+
+bool parse_text_draft_list(const std::vector<uint8_t>& raw, int64_t n_vocab, std::vector<uint8_t>& out_bytes,
+                           std::string& err) {
+    const std::string text((const char*) raw.data(), raw.size());
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < text.size();) {
+        const size_t eol = std::min(text.find('\n', at), text.size());
+        lines.push_back(text.substr(at, eol - at));
+        at = eol + 1;
+    }
+    long made_for = -1;
+    for (const std::string& line : lines) {
+        if (line.empty() || line[0] != '#') continue;
+        for (size_t p = line.find("n_vocab="); p != std::string::npos; p = line.find("n_vocab=", p + 8)) {
+            size_t q = p + 8;
+            while (q < line.size() && line[q] >= '0' && line[q] <= '9') ++q;
+            long v = -1;
+            const bool ended = q == line.size() || std::isspace((unsigned char) line[q]) || line[q] == ')';
+            if (!ended || !parse_decimal(line.substr(p + 8, q - p - 8), v) || (made_for >= 0 && v != made_for)) {
+                err = "its n_vocab header is not one whole number";
+                return false;
+            }
+            made_for = v;
+        }
+    }
+    if (made_for >= 0 && made_for != n_vocab) {
+        err = "made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab);
+        return false;
+    }
+    std::vector<int32_t> ids;
+    for (const std::string& line : lines) {
+        if (!line.empty() && line[0] == '#') continue;
+        for (size_t i = 0; i < line.size();) {
+            if (std::isspace((unsigned char) line[i])) { ++i; continue; }
+            size_t j = i;
+            while (j < line.size() && !std::isspace((unsigned char) line[j])) ++j;
+            const std::string word = line.substr(i, j - i);
+            i = j;
+            long id = -1;
+            if (!parse_decimal(word, id)) { err = "'" + word + "' is not a token id"; return false; }
+            ids.push_back((int32_t) id);
+        }
+    }
+    out_bytes.resize(ids.size() * 4);
+    if (!ids.empty()) std::memcpy(out_bytes.data(), ids.data(), out_bytes.size());
+    err = draft_list_check(out_bytes, n_vocab);
+    return err.empty();
+}
+
+}  // namespace
+
 bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err) {
     FileRange file(path);
     uint64_t sz = 0;
     if (!platform::file_size(path, sz)) { err = "cannot open " + path; return false; }
+    if (is_txt_path(path)) {
+        if (sz == 0) { err = "empty draft vocabulary"; return false; }
+        if (sz > (64ull << 20)) { err = "text draft vocabulary exceeds 64 MiB"; return false; }
+        file.bytes = sz;
+        std::vector<uint8_t> raw;
+        if (!read_range(file, raw, err)) return false;
+        auto bytes = std::make_shared<std::vector<uint8_t>>();
+        if (!parse_text_draft_list(raw, n_vocab, *bytes, err)) return false;
+        file.bytes = bytes->size();
+        file.held = std::move(bytes);
+        out = std::move(file);
+        return true;
+    }
     const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
     if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }
     if (sz > most) {

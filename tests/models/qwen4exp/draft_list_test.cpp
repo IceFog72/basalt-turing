@@ -87,6 +87,39 @@ int main() {
     check(!read_range_at(r, 16, &third, 8, err), "a read past the held bytes: refused");
     std::vector<int32_t> base;
     check(dflash2_read_list(r, V, 2, base, err) && base == std::vector<int32_t>({2, 6, 30}), "a block drafter reads its base tier");
+
+    // text draft vocabulary lists (.txt): # comments, optional n_vocab=N header, whitespace-separated decimal ids
+    auto write_txt = [&](const std::string& name, const std::string& text) {
+        const std::string path = "draft_list_test_" + name + ".txt";
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (f) {
+            if (!text.empty()) std::fwrite(text.data(), 1, text.size(), f);
+            std::fclose(f);
+        }
+        return path;
+    };
+    const std::string tgood = write_txt("good", "# header (n_vocab=4096)\n2 6 30\n1 4\n");
+    err.clear();
+    const bool tread = draft_list_read(tgood, V, r, err);
+    check(tread && err.empty() && r.held != nullptr && r.size() == 5 * 4, "text list: read and validated");
+    const std::string twrong = write_txt("wrong_nv", "# header (n_vocab=9999)\n0 1 2\n");
+    err.clear();
+    check(!draft_list_read(twrong, V, r, err) && err.find("made for a vocabulary of 9999") != std::string::npos,
+          "text list: mismatched n_vocab refused");
+    const std::string tbad = write_txt("bad_tok", "# header\n0 1 abc 2\n");
+    err.clear();
+    check(!draft_list_read(tbad, V, r, err) && err.find("not a token id") != std::string::npos,
+          "text list: non-decimal token refused");
+    err.clear();
+    FILE* probe = std::fopen("data/draft-vocab/qwen4-mtp.txt", "rb");
+    if (probe) std::fclose(probe);
+    const std::string q4_path = probe ? "data/draft-vocab/qwen4-mtp.txt" : "../data/draft-vocab/qwen4-mtp.txt";
+    const bool q4read = draft_list_read(q4_path, 248320, r, err);
+    check(q4read && err.empty() && r.size() == 24000 * 4, "text draft vocab qwen4-mtp.txt: 24000 ids ok");
+    std::remove(tgood.c_str());
+    std::remove(twrong.c_str());
+    std::remove(tbad.c_str());
+
     std::remove(bad.c_str());
     std::remove(good.c_str());
     std::printf("qwen4exp_draft_list_test: %d failures\n", failures);

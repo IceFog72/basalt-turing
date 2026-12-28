@@ -45,9 +45,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
+        int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
         {
             basalt::core::ModelGeometry gm;
-            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
@@ -59,9 +59,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
-            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
-            // where they would read the pack's mtp/draft_vocab section
-            if (!o.draft_vocab.empty()) {
+            // --draft-vocab FILE | none: read and checked once, whether or not a drafter runs; the drafters read these
+            // bytes where they would read the pack's mtp/draft_vocab section
+            if (o.draft_vocab == "none") {
+                srcs.mtp_draft_vocab = {};
+                basalt::log::info("basalt generate", "draft vocabulary: disabled (--draft-vocab none)");
+            } else if (!o.draft_vocab.empty()) {
                 std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
                 if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
                     verr = verr.empty() ? "cannot be read" : verr;
@@ -118,6 +121,21 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         else if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
+        // auto-load shipped qwen4-mtp.txt when MTP runs without a pack or CLI draft vocabulary (--draft-vocab none opts out)
+        if (!o.mtp.empty() && o.draft_vocab.empty() && srcs.mtp_draft_vocab.empty() && n_vocab > 0) {
+            const std::string def_dv = basalt::platform::install_root() + "/data/draft-vocab/qwen4-mtp.txt";
+            uint64_t dv_sz = 0;
+            if (basalt::platform::file_size(def_dv, dv_sz) && dv_sz > 0) {
+                std::string dv_err;
+                if (basalt::core::draft_list_read(def_dv, n_vocab, srcs.mtp_draft_vocab, dv_err)) {
+                    basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s (default)",
+                                      (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), def_dv.c_str());
+                } else {
+                    basalt::log::info("basalt generate", "default draft vocabulary %s skipped: %s",
+                                      def_dv.c_str(), dv_err.c_str());
+                }
+            }
+        }
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {
