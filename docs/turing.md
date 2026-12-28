@@ -56,7 +56,7 @@ python serve/server.py \
 
 Hardware: RTX 2060 6 GiB (`sm_75`, PCIe 3.0 x16 @ 13.1 GB/s, ~19% / ~2,040 expert slots in VRAM) + Ryzen 7 2700X (Zen+, AVX2, `pool=7`) + `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt` (MTP attached) + standalone `Q8_0` `--ple-gguf` (`--ple-io direct --kv nvfp4 --max-context 96000 --vram-reserve-mib 128`, `temperature=0.0`, SSE streaming). PolyStrata reference: [IceFog72/PolyStrata-gbnf_rtx20xx](https://github.com/IceFog72/PolyStrata-gbnf_rtx20xx) (`feature/gbnf-turing` @ `c7131e8f5`, `GSQ-RCO-Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4`, `--kv q8_0`, `--ple-direct`, `--vram-reserve-mib 256`, `STRATA_SM75_PERF=0`):
 
-| Workload | PolyStrata (MTP, `defer-rank 4`) | basalt-turing (MTP `--spec 3`, `rts4`) | basalt-turing (MTP `--spec 3`, lossless) |
+| Workload | PolyStrata (MTP, `--defer-rank 4`) | basalt-turing (MTP `--spec 3`, `--route-tail-skip 4`) | basalt-turing (MTP `--spec 3`, lossless) |
 |---|---:|---:|---:|
 | Short chat (256 tok) — decode / TTFT | 59.7 tok/s / 1.29 s | **69.5 tok/s** / **0.53 s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s / 0.81 s (`dl=2.1`, `hit=67.2%`) |
 | Short JSON (512 tok) — decode / TTFT | 64.7 tok/s / 0.93 s | **78.9 tok/s** / **0.58 s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s / 0.91 s (`dl=2.3`, `hit=78.7%`) |

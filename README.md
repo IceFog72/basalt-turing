@@ -99,7 +99,7 @@ Apples-to-apples greedy (`temperature=0.0`, SSE streaming) benchmark on RTX 2060
 - **basalt-turing (`80e4bb341`, `--route-tail-skip 4`):** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3`, auto 24k draft vocab, `pool=7`, `--vram-reserve-mib 128`
 - **basalt-turing (`80e4bb341`, lossless):** identical to above without `--route-tail-skip` (all 8/8 routed experts evaluated)
 
-| Workload | PolyStrata (MTP, `defer-rank 4`) | basalt-turing (MTP `--spec 3`, `rts4`) | basalt-turing (MTP `--spec 3`, lossless) |
+| Workload | PolyStrata (MTP, `--defer-rank 4`) | basalt-turing (MTP `--spec 3`, `--route-tail-skip 4`) | basalt-turing (MTP `--spec 3`, lossless) |
 |---|---:|---:|---:|
 | Short chat (256 tok) — decode | 59.7 tok/s (`hit=52.5%`) | **69.5 tok/s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s (`dl=2.1`, `hit=67.2%`) |
 | Short chat — TTFT | 1.29 s | **0.53 s** | 0.81 s |
@@ -110,7 +110,7 @@ Apples-to-apples greedy (`temperature=0.0`, SSE streaming) benchmark on RTX 2060
 | 11.0k ctx chat + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT | 1.60 s | **0.83 s** | 0.84 s |
 | 11.0k ctx chat + 17 KB GBNF Turn 2 — decode | 61.4 tok/s (`hit=62.3%`) | **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
 
-With matched lossy tail-skip (`rts4` vs `defer-rank 4`), `basalt-turing` is **+16–32% faster on decode**, **2.2× faster on 10.5k prefill**, and **1.9× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`defer-rank 4`) on JSON (+5%), 10.5k chat Turn 1 (+6% decode, 2.3× prefill), and 11.0k chat Turn 2 (+4% decode, 1.9× TTFT).
+With matched lossy tail-skip (`--route-tail-skip 4` vs `--defer-rank 4`), `basalt-turing` is **+16–32% faster on decode**, **2.2× faster on 10.5k prefill**, and **1.9× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`--defer-rank 4`) on JSON (+5%), 10.5k chat Turn 1 (+6% decode, 2.3× prefill), and 11.0k chat Turn 2 (+4% decode, 1.9× TTFT).
 
 ## Tried and dropped
 
