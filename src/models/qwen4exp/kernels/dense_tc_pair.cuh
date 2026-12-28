@@ -35,7 +35,7 @@ __host__ __device__ constexpr int pair_sb(int type) {
     if constexpr (LQ) return sb_bytes_lq(type);
     else return sb_bytes(type);
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900 || defined(BASALT_TURING))
 template<int TYPE>
 __device__ __forceinline__ void pair_terms(float (&acc)[4], const uint8_t* rowA, const uint8_t* rowB, int wp, int hb,
                                            int n, int g, int t, const uint8_t* __restrict__ x, int nb32, int nchunk,
@@ -122,7 +122,9 @@ __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* ro
 template<bool XR, bool DB, bool LQ>
 __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, PairMat m0, PairMat m1,
                                                     const uint8_t* __restrict__ x, int n_in, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
+#endif
     constexpr int RB = (DB ? 2 : 1) * 8 * 16 * kMaxCols * 4;
     float* red0 = reinterpret_cast<float*>(smem + 128);   // [buffer][warp][row][column]
     uint32_t* grid = reinterpret_cast<uint32_t*>(smem + 128 + RB);
@@ -131,11 +133,14 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
     const int hb = wp & 3, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int tb0 = 16 * (n_in / 256) * pair_sb<LQ>(m0.type), tb1 = 16 * (n_in / 256) * pair_sb<LQ>(m1.type);
     const int slot_bytes = tb0 > tb1 ? tb0 : tb1;
+#endif
     const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
     if (m0.type == 21 || m1.type == 21)
         for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     auto issue = [&](int i) {
         const int tile = blk + i * nblk;
         const bool second = tile >= nt0;
@@ -162,6 +167,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
             for (int i = 0; i < 2 && i < mine; ++i) issue(i);
     }
+#endif
     __syncthreads();
     pdl_wait();
     XFrag xs[3];
@@ -174,8 +180,10 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const int tile = blk + i * nblk;
         const bool second = tile >= nt0;
         const PairMat& m = second ? m1 : m0;
-        const int row0 = (second ? tile - nt0 : tile) * 16;
+        const int lt = second ? tile - nt0 : tile;
+        const int row0 = lt * 16;
         const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         {
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
@@ -185,6 +193,20 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
             } while (!done);
         }
         const uint8_t* slot = slots + (size_t) (i & 1) * slot_bytes;
+#else
+        {
+            const int rows = min(16, m.n_out - row0);
+            const uint32_t exact = (uint32_t) (rows * row_bytes);
+            const uint32_t vec = exact & ~15u;
+            const uint8_t* src = m.w + (size_t) lt * 16 * row_bytes;
+            for (uint32_t o = (uint32_t) tid * 16u; o < vec; o += 256u * 16u)
+                *reinterpret_cast<uint4*>(slots + o) = *reinterpret_cast<const uint4*>(src + o);
+            for (uint32_t o = vec + (uint32_t) tid * 4u; o < exact; o += 256u * 4u)
+                *reinterpret_cast<uint32_t*>(slots + o) = *reinterpret_cast<const uint32_t*>(src + o);
+            __syncthreads();
+        }
+        const uint8_t* slot = slots;
+#endif
         const uint8_t* rowA = slot + g * row_bytes;
         const uint8_t* rowB = slot + (g + 8) * row_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -237,10 +259,12 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (tid == 0 && i + 2 < mine) {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             issue(i + 2);
         }
+#endif
         if (tid < 16 * kMaxCols) {
             const int row = tid / kMaxCols, col = tid % kMaxCols;
             if (col < ncols && row0 + row < m.n_out) {
@@ -260,7 +284,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 template<bool XR, bool DB, bool LQ>
 __global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                             int n_in, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900 || defined(BASALT_TURING))
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_pair_block<XR, DB, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
 #elif defined(__CUDA_ARCH__)

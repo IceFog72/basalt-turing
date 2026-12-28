@@ -271,7 +271,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     // dm_down_item runs widths other than 640 a warp a row); CUDA0's own share
     // runs the grouped kernels, which take the widths native_expert_supported names
     const bool width = native_expert_supported(gu_type, d_type, n_embd, n_ff) && (!peer || (n_ff <= 640 && n_ff % 32 == 0));
-    return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+    return (!peer || (pair && gu && d)) && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {

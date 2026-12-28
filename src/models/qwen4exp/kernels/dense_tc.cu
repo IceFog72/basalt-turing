@@ -335,15 +335,14 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
-#if defined(BASALT_TURING)
-    // sm_75: dense_tc_pair_kernel uses Hopper cp.async.bulk TMA; route int8-row pairs through dense_sk only.
-    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 4096);
-#else
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
+#if defined(BASALT_TURING)
+    return 128 + 8 * 16 * kMaxCols * 4 + 2048 + tb <= 64 * 1024;
+#else
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 #endif
 }
@@ -355,7 +354,14 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
         std::exit(1);
     }
-    int smem = 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
+#if defined(BASALT_TURING)
+    constexpr int kPairMaxSmem = 64 * 1024;
+    constexpr int kPairSlots = 1;
+#else
+    constexpr int kPairMaxSmem = 99 * 1024;
+    constexpr int kPairSlots = 2;
+#endif
+    int smem = 128 + 8 * 16 * kMaxCols * 4 + 2048 + kPairSlots * 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_pair");
     if (!attr[dev].load(std::memory_order_acquire)) {
@@ -366,7 +372,7 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
             dense_tc_pair_kernel<true, true, false>, dense_tc_pair_kernel<false, false, true>,
             dense_tc_pair_kernel<true, false, true>, dense_tc_pair_kernel<true, true, true>};
         for (auto k : pair_kernels)
-            opt_in_check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
+            opt_in_check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kPairMaxSmem),
                          "dense_tc_pair");
         attr[dev].store(true, std::memory_order_release);
     }
@@ -379,7 +385,7 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
                    : (xr ? dense_tc_pair_kernel<true, false, false> : dense_tc_pair_kernel<false, false, false>);
     int occ = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 256, smem);
-    if (xr && (g_pair & 4) && occ == 1 && smem + 4096 <= 99 * 1024) {
+    if (xr && (g_pair & 4) && occ == 1 && smem + 4096 <= kPairMaxSmem) {
         kern = lq ? dense_tc_pair_kernel<true, true, true> : dense_tc_pair_kernel<true, true, false>;
         smem += 4096;
     }
