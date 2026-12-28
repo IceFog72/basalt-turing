@@ -95,7 +95,7 @@ Detailed technical notes and tables: [docs/turing.md](docs/turing.md).
 Apples-to-apples greedy (`temperature=0.0`, SSE streaming) benchmark on RTX 2060 6 GiB + Ryzen 7 2700X with
 `Qwen4-35B-A3B` (`Q8_0` engram `O_DIRECT`, 96k ctx, **both engines using MTP**):
 
-- **PolyStrata (`strata-poly`):** `GSQ-RCO-Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4` (lossy tail-skip), `--kv q8_0`, `--ple-direct`, `--vram-reserve-mib 256`
+- **PolyStrata (`strata-poly`):** [IceFog72/PolyStrata-gbnf_rtx20xx](https://github.com/IceFog72/PolyStrata-gbnf_rtx20xx) (fork of `VecSzn/PolyStrata`, branch `feature/gbnf-turing` @ `c7131e8f5`), `GSQ-RCO-Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4` (lossy tail-skip), `--kv q8_0`, `--ple-direct`, `--vram-reserve-mib 256`, `STRATA_SM75_PERF=0`
 - **basalt-turing (`80e4bb341`, `--route-tail-skip 4`):** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3`, auto 24k draft vocab, `pool=7`, `--vram-reserve-mib 128`
 - **basalt-turing (`80e4bb341`, lossless):** identical to above without `--route-tail-skip` (all 8/8 routed experts evaluated)
 
