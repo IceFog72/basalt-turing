@@ -13,7 +13,7 @@ Basalt is written by Jesús Gulfo ([jesdga95](https://github.com/jesdga95)) and 
 [LICENSE](LICENSE). This fork preserves that license and copyright, and the upstream credits in
 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
-Branch `turing`, based on upstream `16c67cba` (post-`v0.11.0`). The upstream README follows below the line, unchanged; its Blackwell
+Branch `turing`, synced with upstream `38abae3a1` (post-`v0.11.0`). The upstream README follows below the line, unchanged; its Blackwell
 hardware requirements do not apply to this fork's `sm_75` build.
 
 **This fork builds for `sm_75` (`qwen4exp`) only.** On Blackwell GPUs (`sm_120`/`sm_121`), use upstream Basalt. On Volta
