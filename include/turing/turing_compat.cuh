@@ -202,8 +202,9 @@ __device__ __forceinline__ void mma_16816_f32_f16(
 __device__ __forceinline__ uint32_t bf16x2_to_f16x2_clamped(uint32_t v) {
     const float lo = __uint_as_float(v << 16);
     const float hi = __uint_as_float(v & 0xffff0000u);
-    const __half2 h = __float22half2_rn(
-        make_float2(fminf(fmaxf(lo, -kFp16Max), kFp16Max), fminf(fmaxf(hi, -kFp16Max), kFp16Max)));
+    const float lo_c = isnan(lo) ? lo : fminf(fmaxf(lo, -kFp16Max), kFp16Max);
+    const float hi_c = isnan(hi) ? hi : fminf(fmaxf(hi, -kFp16Max), kFp16Max);
+    const __half2 h = __float22half2_rn(make_float2(lo_c, hi_c));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 

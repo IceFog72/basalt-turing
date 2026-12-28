@@ -413,7 +413,12 @@ DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, cons
     const bool by128 = n_out0 % 128 == 0 && n_out1 % 128 == 0;
     // Large 128-aligned shapes keep BM=128 (128x32 st4 up to 32 cols, 128x64 st2 above) with weight-stationary grid
     // order so fewer waves launch on smaller SM counts while adjacent token tiles share weights in L2.
+#if defined(BASALT_TURING)
+    // Turing dynamic smem cap is 64 KiB; {128, 32, 4} needs 82 KiB, so use {128, 64, 2} (50 KiB) or {64, 64, 2} (34 KiB).
+    if (rows >= 4096 && by128) return DenseSkMmaPlan{128, 64, 2};
+#else
     if (rows >= 4096 && by128) return ncols <= 32 ? DenseSkMmaPlan{128, 32, 4} : DenseSkMmaPlan{128, 64, 2};
+#endif
     const bool out = n_in == 4096 && n_out0 == 2048 && n_out1 == 0;
     // On discrete devices group rows sharing the same activation tile for two full token tiles.
     if (out && ncols == 64 && discrete) return DenseSkMmaPlan{32, 32, 4, true};
@@ -425,7 +430,11 @@ DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, cons
         if (ctas < sm) {
             if (ncols <= 128) return DenseSkMmaPlan{32, 32, 4};
             // Keep row-first traversal for the seven full token tiles on discrete devices.
+#if defined(BASALT_TURING)
+            return DenseSkMmaPlan{64, 64, 2};
+#else
             return DenseSkMmaPlan{128, 32, 4, discrete && ncols == 224};
+#endif
         }
     }
     return DenseSkMmaPlan{64, 64, 2};

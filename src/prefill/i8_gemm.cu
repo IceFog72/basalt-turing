@@ -892,8 +892,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     bool any_planes = false;
     for (int i = 0; i < nseg; ++i) any_planes |= seg[i].planes;
     if (any_planes) {
+#if defined(BASALT_TURING)
+        basalt::log::error("basalt", "i8 gemm: bit-plane TMA segments are not supported on Turing (sm_75)");
+        std::exit(1);
+#else
         if (nseg != 1) { basalt::log::error("basalt", "i8 gemm: bit-plane segment must be single"); std::exit(1); }
         return gemm_planes_dispatch(seg[0], w_cols, act, tokens, epi, st, act_scales, raster_group((int) ((tokens + 127) / 128)));
+#endif
     }
 #if defined(BASALT_TURING)
     (void) ws; (void) ws_bytes;

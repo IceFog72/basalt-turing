@@ -24,7 +24,14 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
 }
 }  // namespace
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) {
+#if defined(BASALT_TURING)
+    (void) n_embd;
+    return false;
+#else
+    return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120;
+#endif
+}
 
 #if !defined(BASALT_TURING)
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };

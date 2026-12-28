@@ -382,8 +382,13 @@ void launch_nc(const void* w, const void* x, float* y, int n_in, int n_out, cuda
 }  // namespace
 
 bool q5k_head_supported(int n_in, int ncols) {
+#if defined(BASALT_TURING)
+    constexpr size_t kMaxSmem = 64 * 1024;
+#else
+    constexpr size_t kMaxSmem = 96 * 1024;
+#endif
     return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 8 &&
-           (size_t) ncols * (n_in / Q8K) * XS * sizeof(int4) <= 96 * 1024;
+           (size_t) ncols * (n_in / Q8K) * XS * sizeof(int4) <= kMaxSmem;
 }
 
 size_t q5k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }

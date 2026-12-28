@@ -618,8 +618,13 @@ void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p
     const cudaStream_t s = (cudaStream_t) stream;
     const bool mx = L.gu_type == xt::kMxfp8, ink = L.n_embd == kInkWidth;
     if (mx) {
+#if defined(BASALT_TURING)
+        basalt::log::error("basalt", "moe gate_up_layout: MXFP8 tile not supported on Turing (sm_75)");
+        std::exit(1);
+#else
         if (ink) layout_gate_up_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s);
         else layout_gate_up_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, xh, h, s);
+#endif
     } else {
 #if defined(BASALT_TURING)
         turing_gate_up_nvfp4(L, n_expert, p, xh, h, s);
@@ -636,8 +641,13 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
     const cudaStream_t s = (cudaStream_t) stream;
     const bool mx = L.gu_type == xt::kMxfp8, ink = L.n_embd == kInkWidth;
     if (mx) {
+#if defined(BASALT_TURING)
+        basalt::log::error("basalt", "moe down_layout: MXFP8 tile not supported on Turing (sm_75)");
+        std::exit(1);
+#else
         if (ink) layout_down_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
         else layout_down_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, h, y, s);
+#endif
     } else {
 #if defined(BASALT_TURING)
         turing_down_nvfp4(L, n_expert, p, h, y, s);

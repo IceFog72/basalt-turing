@@ -94,7 +94,7 @@ __global__ __launch_bounds__(128) void turing_moe_nvfp4_kernel(const TuringMoeAr
     // Grid: x = row tile (64 rows of output), y = block inside expert (or flat block), z = expert (non-FLAT).
     int j, tp;
     if constexpr (FLAT) {
-        const int y = a.blk_off[0] + (int) (blockIdx.y >> 1);
+        const int y = (int) (blockIdx.y >> 1);
         if (y >= a.blk_off[a.n]) return;
         int lo = 0, hi = a.n;
         while (hi - lo > 1) {

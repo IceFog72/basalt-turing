@@ -951,8 +951,48 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
         basalt::throw_runtime("native_mxfp8_mmvq_relu2_q8_1 launch: %s", cudaGetErrorString(e));
 }
 
+#if defined(BASALT_TURING)
+namespace {
+__global__ void turing_bf16_mmvq_kernel(const uint16_t* __restrict__ w, const uint8_t* __restrict__ x_q8_1,
+                                        float* __restrict__ y, int n_in, int n_out, int ncols) {
+    constexpr int kWarpsPerBlock = 8;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int) blockIdx.x * kWarpsPerBlock + warp;
+    const int col = (int) blockIdx.y;
+    if (row >= n_out || col >= ncols) return;
+
+    const int nb = n_in >> 5;
+    const uint16_t* wr = w + (int64_t) row * n_in;
+    const uint8_t* xc = x_q8_1 + (int64_t) col * nb * 36;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = xc + (int64_t) b * 36;
+        const __half d_h = *reinterpret_cast<const __half*>(blk);
+        const float d = __half2float(d_h);
+        const int8_t q = reinterpret_cast<const int8_t*>(blk + 4)[lane];
+        const float wf = __uint_as_float((uint32_t) wr[(b << 5) + lane] << 16);
+        sum = __fmaf_rn(wf, d * (float) q, sum);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0) y[(int64_t) col * n_out + row] = sum;
+}
+}  // namespace
+#endif
+
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(BASALT_TURING)
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0 || ncols <= 0 || !weights || !x_q8_1 || !y)
+        basalt::throw_invalid("native BF16 MMVQ: invalid arguments");
+    const dim3 grid((unsigned) ((n_out + 7) / 8), (unsigned) ncols);
+    turing_bf16_mmvq_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(weights), static_cast<const uint8_t*>(x_q8_1), y, n_in, n_out, ncols);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) basalt::throw_runtime("native BF16 MMVQ launch: %s", cudaGetErrorString(e));
+#else
     launch<30>(weights, x_q8_1, y, n_in, n_out, n_out, ncols, stream);
+#endif
 }
 
 }  // namespace basalt::kernels
