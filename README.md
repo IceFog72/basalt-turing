@@ -1,3 +1,129 @@
+# basalt-turing: Basalt on NVIDIA Turing (`sm_75`)
+
+> **Unofficial community fork.** This repository is not affiliated with, endorsed by, or supported by the Basalt project
+> or its author. Please do not file Turing (`sm_75`) or Zen+ issues upstream; open them in this repository instead.
+
+`basalt-turing` is a fork of [Basalt](https://github.com/jesdga95/basalt) that runs Basalt's **Qwen4-35B-A3B** (`qwen4exp`)
+path on **NVIDIA Turing GPUs (`sm_75`)** — including low-VRAM 6 GiB cards like the **RTX 2060** with CPU-offloaded MoE
+experts — plus AVX2 optimizations for **AMD Zen 1 / Zen+** CPUs. Upstream Basalt only targets Blackwell (`sm_120`/`sm_121`);
+this fork adds native Turing Tensor Core (IMMA `m8n8k16`, HMMA `m16n8k8`, `ldmatrix`) and `<= 64 KiB` shared-memory variants
+of the kernels on the `qwen4exp` path.
+
+Basalt is written by Jesús Gulfo ([jesdga95](https://github.com/jesdga95)) and released under the MIT license; see
+[LICENSE](LICENSE). This fork preserves that license and copyright, and the upstream credits in
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+
+Branch `turing`, based on upstream `16c67cba` (post-`v0.11.0`). The upstream README follows below the line, unchanged; its Blackwell
+hardware requirements do not apply to this fork's `sm_75` build.
+
+**This fork builds for `sm_75` (`qwen4exp`) only.** On Blackwell GPUs (`sm_120`/`sm_121`), use upstream Basalt. On Volta
+(`sm_70`), see [basalt-volta](https://github.com/sbalbale/basalt-volta).
+
+## Status
+
+Tested on:
+
+| Part | Detail |
+|---|---|
+| GPU | NVIDIA GeForce RTX 2060 6 GiB on PCIe 3.0 x16 (30 SMs, `sm_75`, 64 KiB max opt-in smem, IMMA `s8`/`u8` + HMMA `f16` + `ldmatrix`, no BF16/TF32/FP4 MMA or `cp.async`) |
+| CPU | AMD Ryzen 7 2700X (Zen+, 8c/16t, 2×8 MiB L3, AVX2/FMA/F16C, no AVX-512) |
+| RAM | 40 GB DDR4 (11.4 GiB page-locked expert complement in RAM, ~2,040 hot experts in VRAM) |
+| Toolchain | Linux x86-64, GCC 16, CMake 4.5, Ninja, CUDA 13.4, NVIDIA driver 615.71 |
+
+Not tested:
+
+- Other Turing cards (RTX 2060 Super / 2070 / 2080 / 2080 Ti, Titan RTX, Tesla T4, Quadro RTX) — expected to work; more VRAM increases GPU expert cache hit rate.
+- GTX 16xx (`sm_75` without Tensor Cores) — will not work with the IMMA/HMMA paths.
+- Multi-GPU / peer-GPU setups, Windows builds, and non-`qwen4exp` models.
+
+## Build
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBASALT_TARGET_ARCH=75 \
+  -DBASALT_MODELS=qwen4exp \
+  -DBASALT_CPU_TUNE=znver1 \
+  -DBASALT_CUDA_JOBS=4
+cmake --build build --target basalt basalt-bench basalt-device basalt-vision -j$(nproc)
+```
+
+- `BASALT_TARGET_ARCH=75` defines `BASALT_TURING=1` and compiles `75-real` kernels within Turing's 64 KiB shared-memory cap.
+- `BASALT_CPU_TUNE=znver1` (optional) tunes the AVX2 CPU expert kernels for Zen 1 / Zen+; omit or set to another `-mtune=` value on other CPUs.
+- Binaries land in `bin/`.
+
+## How to get the models
+
+The `.basalt` model packs are the same files upstream uses (e.g. `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt` or `Qwen4-35B-A3B-NVFP4.basalt`).
+
+- **MTP drafter:** Attach MTP (`mtp/dense`, `mtp/dense.index`, `mtp/experts`) to a pack using `tools/model_file.py` if not already present. Packs without prebuilt `hc8` MTP matrices are quantized on the fly via `hc8_adopt`.
+- **Standalone Q8_0 Engram (`--ple-gguf` / `BASALT_PLE_GGUF`):** Optionally override a pack's bundled `IQ4_NL` n-gram table with a higher-precision `Q8_0` GGUF engram file without repacking, paired with `--ple-io direct` to stream directly from NVMe with `O_DIRECT`.
+
+## Serve
+
+```sh
+ulimit -c 0
+python serve/server.py \
+  --engine-bin ./bin/basalt \
+  --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt \
+  --port 18094 --request-lines \
+  --gbnf-grammar on --more-samplers on \
+  --ple-gguf /path/to/engram-Q8_0.gguf --ple-io direct \
+  --kv nvfp4 --max-context 96000 --vram-reserve-mib 128 \
+  --drafter mtp --spec 3 --route-tail-skip 4
+```
+
+- **Auto 24k draft vocab:** When `--drafter mtp` runs without `--draft-vocab`, `basalt` automatically loads `data/draft-vocab/qwen4-mtp.txt` (24,000 tokens out of 248,320), cutting draft-head compute ~10× and making `--spec 3` faster than `--spec 2`. Pass `--draft-vocab none` to opt out and draft over the full vocabulary.
+- **Lossless mode:** Remove `--route-tail-skip 4` to evaluate every missed expert (slower on 6 GiB VRAM, exact routing).
+- **Custom GBNF grammars (`--gbnf-grammar on`):** If your client's GBNF grammar `root` emits `<think>` itself, pass `enable_thinking: false` in the request so Qwen4 does not emit a separate unconstrained reasoning block before the grammar takes over.
+
+## What changed for Turing and Zen+
+
+- **Turing Tensor Core & compat layer (`include/turing/`):** `turing_compat.cuh`, `turing_hmma.cuh`, `turing_nvfp4.cuh` provide `sm_75` IMMA (`mma.m8n8k16` `s8`/`u8`), HMMA (`mma.m16n8k8` `f16`), `ldmatrix`, warp-reduction fallbacks, and software FP4/FP8/BF16/TF32 helpers, plus `<= 64 KiB` smem budgets across decode/prefill kernels (`dense_tc`, `dense_sk`, `q8_mma`, `window_gemm_nvfp4`, `q5k_head`, `moe_fp4_turing`).
+- **Decode dense & MoE kernels:**
+  - Ported `dense_tc_pair` to `sm_75` with single-buffer 256-thread cooperative `uint4` loads (`<= 64 KiB` smem), eliminating GDN `qkv+z` `native_mmvq` fallbacks.
+  - Enabled `native_gu2_kernel<TG, TG, 64>` 2-row shared-grid MoE gate/up for `n_embd=2048` (`IQ2_*`/`IQ3_*`/`Q2_0`/`IQ4_XS`): **+19.6% faster** VRAM gate/up on RTX 2060 (`141.75 → 118.49 µs` in `native_grouped_parity --bench-ab gu2`).
+  - Enabled single-GPU device-planned `dec_moe` tail (`pcie=0.0%`), unlocking `--route-tail-skip`.
+  - Fused non-cluster `dec_gdn_rec` (Volta/Turing single-barrier split + norm) and `turing_bf16_mmvq_kernel` for mixed-quant packs with BF16 QSA projections.
+- **MTP & Engram:** On-the-fly `hc8_adopt` fallback for attached MTP sections; `.txt` draft-vocab loader and automatic `data/draft-vocab/qwen4-mtp.txt` loading; `--ple-gguf` / `BASALT_PLE_GGUF` override.
+- **Zen 1 / Zen+ CPU offload:** Physical-core auto pool cap (`pool=7` + 1 host thread on 8c/16t instead of SMT-contended `pool=11`); 2-row activation-sharing AVX2 `row_dot2` + `row_dot2_iq2xs` (1406/1406 bit-exact frozen hash pass; `IQ2_XS` `down nt=2` +13%); `BASALT_CPU_TUNE`.
+
+Detailed technical notes and tables: [docs/turing.md](docs/turing.md).
+
+## Benchmarks on RTX 2060 6 GiB (same machine)
+
+Comparison on RTX 2060 6 GiB + Ryzen 7 2700X with `Qwen4-35B-A3B` (`Q8_0` engram `O_DIRECT`, 96k ctx):
+
+- **PolyStrata reference:** `Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4`, `--kv q8_0`
+- **basalt-turing:** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3 --route-tail-skip 4`, auto 24k draft vocab, `pool=7`
+
+| Workload | PolyStrata | basalt-turing (MTP `--spec 3`, `rts4`) | basalt-turing (lossless, no `rts`) |
+|---|---:|---:|---:|
+| Short chat (256 tok, greedy) | 56.0 tok/s | **68.3 tok/s** (`dl=2.0`, `hit=80%`) | 51.1 tok/s |
+| Short JSON (512 tok, greedy) | 65.6 tok/s | **80.7 tok/s** (`dl=2.3`, `hit=90%`) | 58.2 tok/s |
+| Short prompt prefill | 32–58 tok/s | **90–95 tok/s** | ~90 tok/s |
+| 10.5k ctx RP + 17 KB GBNF Turn 1 | — | **74.3 tok/s** (prefill **978.8 tok/s**) | — |
+| 11.0k ctx RP + 17 KB GBNF Turn 2 (10.5k KV hit) | — | **78.6 tok/s** (**0.9s TTFT**) | — |
+
+## Tried and dropped
+
+| Idea | Result |
+|---|---|
+| DFlash 2 drafter (`--spec 8`) | 37.8–43.7 tok/s on chat/prose; 8-layer drafter steals ~0.8–1.0 GiB from the 6 GiB expert cache and 9-token verify windows blow up distinct CPU MoE misses |
+| `mid_chain` fused decode | Requires Hopper `sm_90` TMA + 101 KiB smem (`sm_75` hardware cap is 64 KiB) |
+| `dec_moe_glue_ok` fused router+HC | Only applies to `NE == 512 && K == 10` (Qwen4-35B-A3B is `256 / 8`) |
+| `ik_llama.cpp` `_R4` weight repacking | Requires a second 11.4 GB RAM copy; GPU cache requires standard GGML block layout |
+| `--vram-reserve-mib 32` vs `128` | Same ~2,040 GPU expert slots due to internal graph/pipe headroom floor; kept `128` for desktop safety |
+| SMT worker threads (`pool=11` on 8c/16t Zen+) | Contended on L1/L2 and FMA units; capping to physical cores (`pool=7`) won clearly |
+
+## Related projects
+
+- Upstream [Basalt](https://github.com/jesdga95/basalt) (Blackwell `sm_120`/`sm_121`)
+- [basalt-volta](https://github.com/sbalbale/basalt-volta) (Volta `sm_70`, source of the single-barrier GDN split and `--ple-gguf` ideas)
+- [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (inspiration for 2-row AVX2 activation sharing)
+
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs

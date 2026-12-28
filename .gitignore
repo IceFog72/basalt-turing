@@ -19,3 +19,22 @@ tools/convert/libfp4q_cuda.so
 tools/convert/fp4q_cuda.dll
 tools/convert/fp4q_cuda.exp
 tools/convert/fp4q_cuda.lib
+
+# Local tooling, temp test outputs, and runtime artifacts
+.unlazy/
+.claude/
+.codex/
+.vscode/
+.idea/
+appdata/
+basalt_config.json
+draft_list_test_*.bin
+*.basalt
+*.gguf
+*.gguf.bak
+*.tmp
+*.bak
+*.swp
+*~
+core
+core.*
