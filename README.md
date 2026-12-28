@@ -105,12 +105,12 @@ Apples-to-apples greedy (`temperature=0.0`, SSE streaming) benchmark on RTX 2060
 | Short chat — TTFT | 1.29 s | **0.53 s** | 0.81 s |
 | Short JSON (512 tok) — decode | 64.7 tok/s (`hit=64.3%`) | **78.9 tok/s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s (`dl=2.3`, `hit=78.7%`) |
 | Short JSON — TTFT | 0.93 s | **0.58 s** | 0.91 s |
-| 10.5k ctx RP + 17 KB GBNF Turn 1 — prefill | 457.5 tok/s (23.06 s) | **1,020.7 tok/s** (10.40 s) | **1,056.7 tok/s** (10.07 s) |
-| 10.5k ctx RP + 17 KB GBNF Turn 1 — decode | 59.1 tok/s (`hit=59.8%`) | **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
-| 11.0k ctx RP + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT | 1.60 s | **0.83 s** | 0.84 s |
-| 11.0k ctx RP + 17 KB GBNF Turn 2 — decode | 61.4 tok/s (`hit=62.3%`) | **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+| 10.5k ctx chat + 17 KB GBNF Turn 1 — prefill | 457.5 tok/s (23.06 s) | **1,020.7 tok/s** (10.40 s) | **1,056.7 tok/s** (10.07 s) |
+| 10.5k ctx chat + 17 KB GBNF Turn 1 — decode | 59.1 tok/s (`hit=59.8%`) | **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
+| 11.0k ctx chat + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT | 1.60 s | **0.83 s** | 0.84 s |
+| 11.0k ctx chat + 17 KB GBNF Turn 2 — decode | 61.4 tok/s (`hit=62.3%`) | **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
 
-With matched lossy tail-skip (`rts4` vs `defer-rank 4`), `basalt-turing` is **+16–32% faster on decode**, **2.2× faster on 10.5k prefill**, and **1.9× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`defer-rank 4`) on JSON (+5%), 10.5k RP Turn 1 (+6% decode, 2.3× prefill), and 11.0k RP Turn 2 (+4% decode, 1.9× TTFT).
+With matched lossy tail-skip (`rts4` vs `defer-rank 4`), `basalt-turing` is **+16–32% faster on decode**, **2.2× faster on 10.5k prefill**, and **1.9× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`defer-rank 4`) on JSON (+5%), 10.5k chat Turn 1 (+6% decode, 2.3× prefill), and 11.0k chat Turn 2 (+4% decode, 1.9× TTFT).
 
 ## Tried and dropped
 

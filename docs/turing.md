@@ -60,6 +60,6 @@ Hardware: RTX 2060 6 GiB (`sm_75`, PCIe 3.0 x16 @ 13.1 GB/s, ~19% / ~2,040 exper
 |---|---:|---:|---:|
 | Short chat (256 tok) — decode / TTFT | 59.7 tok/s / 1.29 s | **69.5 tok/s** / **0.53 s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s / 0.81 s (`dl=2.1`, `hit=67.2%`) |
 | Short JSON (512 tok) — decode / TTFT | 64.7 tok/s / 0.93 s | **78.9 tok/s** / **0.58 s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s / 0.91 s (`dl=2.3`, `hit=78.7%`) |
-| 10.5k ctx RP + 17 KB GBNF Turn 1 — prefill / decode | 457.5 / 59.1 tok/s | **1,020.7** / **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | **1,056.7** / 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
-| 11.0k ctx RP + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT / decode | 1.60 s / 61.4 tok/s | **0.83 s** / **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 0.84 s / 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+| 10.5k ctx chat + 17 KB GBNF Turn 1 — prefill / decode | 457.5 / 59.1 tok/s | **1,020.7** / **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | **1,056.7** / 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
+| 11.0k ctx chat + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT / decode | 1.60 s / 61.4 tok/s | **0.83 s** / **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 0.84 s / 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
 | `basalt-bench` conv / struct / prose (DFlash2 `--spec 8`, 16k ctx) | — | 43.7 / 68.3 / 42.3 tok/s | — |
