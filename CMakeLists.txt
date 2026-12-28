@@ -165,7 +165,11 @@ else()
   set(_isa_avx512_novbmi_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma")
   # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
   # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.
+  set(BASALT_CPU_TUNE "" CACHE STRING "Optional -mtune=<cpu> for x86 AVX2 kernels (e.g. znver1, native)")
   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
+  if(BASALT_CPU_TUNE)
+    list(APPEND _isa_avx2_flags "-mtune=${BASALT_CPU_TUNE}")
+  endif()
   set(_isa_avx2_bmi2_flags "-mavx2;-mfma;-mf16c;-mbmi2;-mno-avx512f")
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2;-mno-avx512f")
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")

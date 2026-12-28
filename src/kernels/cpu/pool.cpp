@@ -78,6 +78,21 @@ PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_co
     if (guest_topology && p_threads <= p_cores && cpus == worker_cores + 1 && base == worker_cores && base >= 12)
         return {base, 2 * base / 3};
     if (p_cores <= 0 || p_threads <= p_cores) return {base};
+#if defined(__x86_64__) || defined(_M_X64)
+    // AMD Zen 1 / Zen+ (family 0x17, model < 0x30) splits 256-bit AVX2 across one 128-bit FP/vec pipe per physical
+    // core: SMT oversubscription adds barrier tail latency instead of throughput. Keep 1 worker per physical core.
+    {
+        unsigned r[4] = {0, 0, 0, 0};
+        platform::cpuid(0, 0, r);
+        if (r[1] == 0x68747541u && r[3] == 0x69746e65u && r[2] == 0x444d4163u && r[0] >= 1) {
+            platform::cpuid(1, 0, r);
+            const unsigned base_fam = (r[0] >> 8) & 0xfu;
+            const unsigned fam = base_fam + (base_fam == 0xfu ? ((r[0] >> 20) & 0xffu) : 0u);
+            const unsigned mod = ((r[0] >> 4) & 0xfu) + ((base_fam == 0x6u || base_fam == 0xfu) ? ((r[0] >> 16) & 0xfu) << 4 : 0u);
+            if (fam == 0x17u && mod < 0x30u) return {base};
+        }
+    }
+#endif
     // Leave at least two logical processors beside the host thread on SMT hosts so OS/driver threads stay responsive.
     int high = std::min(base + (p_threads - p_cores) / 2, std::max(base, p_threads - 3));
     if (cpu_quota > 0) high = std::min(high, std::max(1, (int) cpu_quota - 1));

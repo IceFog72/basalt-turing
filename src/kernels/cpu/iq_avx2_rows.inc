@@ -638,6 +638,61 @@ inline bool gather_here() {
 
 inline int rows_mode() { return gather_here() ? 1 : 0; }
 
+template <int TY, int NT, bool Exact = false>
+inline void row_dot2(const uint8_t* row0, const uint8_t* row1, int nblocks, const block_q8_K* const* y, float* res0,
+                     float* res1) {
+    __m256 accf0[NT], accf1[NT];
+    for (int t = 0; t < NT; ++t) {
+        accf0[t] = _mm256_setzero_ps();
+        accf1[t] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk0 = row0 + (size_t) i * Fmt32<TY>::bytes;
+        const uint8_t* blk1 = row1 + (size_t) i * Fmt32<TY>::bytes;
+        rows_ahead(blk0 + prefetch_ahead);
+        rows_ahead(blk1 + prefetch_ahead);
+        __m256i acci0[NT], acci1[NT];
+        for (int t = 0; t < NT; ++t) {
+            acci0[t] = _mm256_setzero_si256();
+            acci1[t] = _mm256_setzero_si256();
+        }
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                const int off = 64 * j + 32 * half;
+                __m256i yv[NT];
+                for (int t = 0; t < NT; ++t)
+                    yv[t] = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                __m256i g0, sgn0, sc0;
+                Fmt32<TY>::decode(blk0, j, half, g0, sgn0, sc0);
+                for (int t = 0; t < NT; ++t)
+                    acci0[t] = iq_acc(acci0[t], _mm256_maddubs_epi16(g0, _mm256_sign_epi8(yv[t], sgn0)), sc0);
+                __m256i g1, sgn1, sc1;
+                Fmt32<TY>::decode(blk1, j, half, g1, sgn1, sc1);
+                for (int t = 0; t < NT; ++t)
+                    acci1[t] = iq_acc(acci1[t], _mm256_maddubs_epi16(g1, _mm256_sign_epi8(yv[t], sgn1)), sc1);
+            }
+        }
+        const float dx0 = Exact ? h2f(u16(blk0)) : h2f(u16(blk0)) * Fmt32<TY>::K;
+        const float dx1 = Exact ? h2f(u16(blk1)) : h2f(u16(blk1)) * Fmt32<TY>::K;
+        for (int t = 0; t < NT; ++t) {
+            const float dy = y[t][i].d;
+            accf0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * dy), _mm256_cvtepi32_ps(acci0[t]), accf0[t]);
+            accf1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * dy), _mm256_cvtepi32_ps(acci1[t]), accf1[t]);
+        }
+    }
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) {
+            res0[t] = Fmt32<TY>::K * hsum8_ggml(accf0[t]);
+            res1[t] = Fmt32<TY>::K * hsum8_ggml(accf1[t]);
+        }
+    } else {
+        for (int t = 0; t < NT; ++t) {
+            res0[t] = hsum8(accf0[t]);
+            res1[t] = hsum8(accf1[t]);
+        }
+    }
+}
+
 template <int TY, int NT, int M>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
@@ -646,8 +701,12 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, M>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot_any<TY, NT, M>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        if constexpr (M == 0 && TY != 17 && NT <= 3) {
+            row_dot2<TY, NT, false>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, nb, y, g, u);
+        } else {
+            row_dot_any<TY, NT, M>(blob + (size_t) r * gu_row, nb, y, g);
+            row_dot_any<TY, NT, M>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        }
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }
@@ -656,9 +715,20 @@ template <int TY, int NT, int M, bool Exact = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, M, Exact>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+    const int nb = n / QK_K;
+    float res[NT], res1[NT];
+    int r = r0;
+    if constexpr (M == 0 && TY != 17 && NT <= 3) {
+        for (; r + 1 < r1; r += 2) {
+            row_dot2<TY, NT, Exact>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res, res1);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = res[t];
+                out[t][r + 1] = res1[t];
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        row_dot_any<TY, NT, M, Exact>(w + (size_t) r * row_bytes, nb, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
