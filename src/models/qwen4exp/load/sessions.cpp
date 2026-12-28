@@ -361,7 +361,8 @@ int sessions(Context& context) {
                 return 1;
             }
             basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
-                         (unsigned long long) ple_table.rows(), o.model.c_str());
+                         (unsigned long long) ple_table.rows(),
+                         o.ple_gguf.empty() ? o.model.c_str() : o.ple_gguf.c_str());
         }
     }
     if (tp_on) {

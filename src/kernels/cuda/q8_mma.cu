@@ -591,6 +591,17 @@ bool add_small(const Args& a) {
         if (t <= 48) return launch_sliced<48, 4, 3, true>(a), true;
         return false;
     }
+#if defined(BASALT_TURING)
+    // Turing max dynamic smem is 64 KiB: KW=16 (kBlockK=1024, 2 stages) needs 65-97 KiB and fails to launch.
+    if (t <= 4) return launch_sliced<8, 8, 2, false>(a), true;
+    if (t <= 8) return launch_sliced<8, 8, 2, true>(a), true;
+    if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
+    if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
+    if (t <= 32) return launch_sliced<32, 4, 2, true>(a), true;
+    if (t <= 40) return launch_sliced<40, 4, 2, true>(a), true;
+    if (t <= 48) return launch_sliced<48, 4, 2, true>(a), true;
+    return false;
+#else
     if (t <= 4) return launch_sliced<8, 16, 1, false>(a), true;
     if (t <= 8) return launch_sliced<8, 16, 1, true>(a), true;
     if (t <= 12) return launch_sliced<16, 16, 1, true>(a), true;
@@ -600,6 +611,7 @@ bool add_small(const Args& a) {
     if (t <= 40) return launch_sliced<40, 8, 2, true>(a), true;
     if (t <= 48) return launch_sliced<48, 8, 2, true>(a), true;
     return false;
+#endif
 }
 // linear_projection/q8/shapes/n2048_k10240.cu (the taps' fc)
 bool fc_small(const Args& a) {

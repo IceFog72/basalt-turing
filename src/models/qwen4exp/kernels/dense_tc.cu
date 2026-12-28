@@ -162,8 +162,12 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
+#if !defined(BASALT_TURING)
     if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
     if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+#else
+    (void) w;
+#endif
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
@@ -222,8 +226,13 @@ void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cud
 bool two_ctas(int pb, int n_in) { return 2 * (128 + pb + 16 * (n_in + 16) + 1024) <= 100 * 1024; }
 // the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
 bool wide_ok(int type, const void* w, const void* x, int n_in) {
+#if defined(BASALT_TURING)
+    (void) type; (void) w; (void) x; (void) n_in;
+    return false;
+#else
     return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
            ((uintptr_t) x & 3) == 0;
+#endif
 }
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
 void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
@@ -241,13 +250,8 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
-#if defined(BASALT_TURING)
-    (void) t; (void) n_in;
-    return false;
-#else
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 21 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
-#endif
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
@@ -332,8 +336,8 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #if defined(BASALT_TURING)
-    (void) t0; (void) t1; (void) n_in;
-    return false;
+    // sm_75: dense_tc_pair_kernel uses Hopper cp.async.bulk TMA; route int8-row pairs through dense_sk only.
+    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 4096);
 #else
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
@@ -426,9 +430,9 @@ void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
 }
 
 #if defined(BASALT_TURING)
-int dense_tc_pair_mask() { return 0; }
+int dense_tc_pair_mask() { return g_pair; }
 
-int dense_tc_mask() { return 0; }
+int dense_tc_mask() { return 29; }
 #else
 int dense_tc_pair_mask() { return g_pair; }
 

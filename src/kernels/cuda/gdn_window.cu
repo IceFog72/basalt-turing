@@ -25,15 +25,33 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
 }  // namespace
 
 bool dec_gdn_rec_supported(int n_embd) {
-#if defined(BASALT_TURING)
-    (void) n_embd;
-    return false;
-#else
     return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120;
-#endif
 }
 
-#if !defined(BASALT_TURING)
+#if defined(BASALT_TURING)
+static float* turing_rec_scratch(size_t floats, cudaStream_t s) {
+    static float* buf = nullptr;
+    static size_t cap = 0;
+    if (floats <= cap) return buf;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(s, &st);
+    const bool capturing = st != cudaStreamCaptureStatusNone;
+    if (!capturing && buf) {
+        cudaStreamSynchronize(s);
+        cudaFree(buf);
+    }
+    cap = std::max(floats * 2, (size_t) 1 << 19);   // at least 2 MiB
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    const cudaError_t e = cudaMalloc(&buf, cap * sizeof(float));
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "dec_gdn_rec (turing): scratch allocation failed (%s)", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return buf;
+}
+#else
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
@@ -71,13 +89,17 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         std::exit(1);
     }
 #if defined(BASALT_TURING)
-    if (n_tok <= kSegMaxT && a.o != nullptr) {
-        dec_gdn_rec_split(a, n_tok, stream);
-        dec_gdn_rec_norm(a, n_tok, stream);
+    if (n_tok <= kSegMaxT) {
+        DecRecArgs a_split = a;
+        if (a_split.o == nullptr) {
+            const int nvl = mapped_heads(a_split);
+            a_split.o = turing_rec_scratch((size_t) n_tok * nvl * S, (cudaStream_t) stream);
+        }
+        dec_gdn_rec_split(a_split, n_tok, stream);
+        dec_gdn_rec_norm(a_split, n_tok, stream);
         return;
     }
-    basalt::log::error("basalt", "dec_gdn_rec: Turing (sm_75) requires non-cluster split path (n_tok=%d <= %d, o=%p)",
-                       n_tok, kSegMaxT, (const void*) a.o);
+    basalt::log::error("basalt", "dec_gdn_rec: Turing (sm_75) requires n_tok=%d <= %d", n_tok, kSegMaxT);
     std::exit(1);
 #else
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);

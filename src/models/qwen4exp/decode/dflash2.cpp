@@ -19,6 +19,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -98,6 +99,10 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
 void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
     if (head_->planes())
         kernels::q80p_mmvq(head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+#if defined(BASALT_TURING)
+    else if (rows > 1 && kernels::dense_tc_supported(head_->type(), (int) n_embd_, (int) n_vocab_, head_->weights()))
+        kernels::dense_tc(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+#endif
     else
         kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
 }

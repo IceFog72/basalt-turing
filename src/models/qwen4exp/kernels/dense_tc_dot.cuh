@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "turing/turing_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,17 +47,30 @@ __host__ __device__ constexpr int one_row_stride(int row_bytes) {
 __device__ __align__(4) int8_t dtc_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                                 1,    13,   25,  38,  53,  69,  89,  113};
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void mma_k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                         uint32_t b1) {
+#if __CUDA_ARCH__ < 800
+    const int a[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int b[2] = {(int) b0, (int) b1};
+    const int z[4] = {0, 0, 0, 0};
+    basalt::turing::mma_16832_s32_s8(d, a, b, z);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#endif
 }
 __device__ __forceinline__ void mma_k16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#if __CUDA_ARCH__ < 800
+    d[0] = d[1] = d[2] = d[3] = 0;
+    const int a[2] = {(int) a0, (int) a1};
+    basalt::turing::mma_16816_s32_s8(d, a, (int) b0);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+#endif
 }
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ uint32_t ld32_b2(const uint8_t* p) {   // 2-byte aligned

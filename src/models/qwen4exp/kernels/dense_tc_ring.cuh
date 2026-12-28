@@ -18,8 +18,7 @@
 
 namespace basalt::kernels {
 namespace {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned: the ring, the warp sums and, for
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 // IQ3_S, the codebook
 template<int TYPE, int S, int MT, int KS>
 __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
@@ -49,13 +48,21 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
                 uint8_t* d = dst + r * RS + 16 * k;
                 const bool edge = (row == 0 && c == 0 && k == 0) || (row == n_out - 1 && c == nchunk - 1);
                 if (!edge) {
+#if __CUDA_ARCH__ < 800
+                    basalt::turing::cp_async_16(d, (const void*) g);
+#else
                     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                                  ::"r"((unsigned) __cvta_generic_to_shared(d)), "l"(g) : "memory");
+#endif
                 } else {
                     const uintptr_t w_end = (uintptr_t) (w + (size_t) n_out * row_bytes);
                     if (g >= (uintptr_t) w && g + 16 <= w_end) {
+#if __CUDA_ARCH__ < 800
+                        basalt::turing::cp_async_16(d, (const void*) g);
+#else
                         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                                      ::"r"((unsigned) __cvta_generic_to_shared(d)), "l"(g) : "memory");
+#endif
                     } else {
                         const uintptr_t lo = g < (uintptr_t) w ? (uintptr_t) w - g : 0;
                         const uintptr_t hi = g + 16 <= w_end ? 16 : w_end - g;
@@ -66,7 +73,13 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             }
         }
     };
-    auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
+    auto commit = [] {
+#if __CUDA_ARCH__ < 800
+        basalt::turing::cp_async_commit();
+#else
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+    };
 #pragma unroll
     for (int q = 0; q < S - 1; ++q) {
         if (q < nunits) issue(q);
@@ -104,7 +117,11 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
                                           : 0.0f;
             }
         }
+#if __CUDA_ARCH__ < 800
+        basalt::turing::cp_async_wait_group<S - 2>();
+#else
         asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
+#endif
         __syncthreads();   // unit u is in for every thread; the slot of unit u - 1 is free
         if (u + S - 1 < nunits) issue(u + S - 1);
         commit();
@@ -138,7 +155,11 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             }
         }
     }
+#if __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_wait_group<0>();
+#else
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 #endif
 
@@ -146,7 +167,7 @@ template<int TYPE, int S, int MT, int KS>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
                                                                  const uint8_t* __restrict__ x, float* __restrict__ y,
                                                                  int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
