@@ -92,24 +92,31 @@ Detailed technical notes and tables: [docs/turing.md](docs/turing.md).
 
 ## Benchmarks on RTX 2060 6 GiB (same machine)
 
-Comparison on RTX 2060 6 GiB + Ryzen 7 2700X with `Qwen4-35B-A3B` (`Q8_0` engram `O_DIRECT`, 96k ctx):
+Apples-to-apples greedy (`temperature=0.0`, SSE streaming) benchmark on RTX 2060 6 GiB + Ryzen 7 2700X with
+`Qwen4-35B-A3B` (`Q8_0` engram `O_DIRECT`, 96k ctx, **both engines using MTP**):
 
-- **PolyStrata reference:** `Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4`, `--kv q8_0`
-- **basalt-turing:** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3 --route-tail-skip 4`, auto 24k draft vocab, `pool=7`
+- **PolyStrata (`strata-poly`):** `GSQ-RCO-Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4` (lossy tail-skip), `--kv q8_0`, `--ple-direct`, `--vram-reserve-mib 256`
+- **basalt-turing (`80e4bb341`, `--route-tail-skip 4`):** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3`, auto 24k draft vocab, `pool=7`, `--vram-reserve-mib 128`
+- **basalt-turing (`80e4bb341`, lossless):** identical to above without `--route-tail-skip` (all 8/8 routed experts evaluated)
 
-| Workload | PolyStrata | basalt-turing (MTP `--spec 3`, `rts4`) | basalt-turing (lossless, no `rts`) |
+| Workload | PolyStrata (MTP, `defer-rank 4`) | basalt-turing (MTP `--spec 3`, `rts4`) | basalt-turing (MTP `--spec 3`, lossless) |
 |---|---:|---:|---:|
-| Short chat (256 tok, greedy) | 56.0 tok/s | **68.3 tok/s** (`dl=2.0`, `hit=80%`) | 51.1 tok/s |
-| Short JSON (512 tok, greedy) | 65.6 tok/s | **80.7 tok/s** (`dl=2.3`, `hit=90%`) | 58.2 tok/s |
-| Short prompt prefill | 32–58 tok/s | **90–95 tok/s** | ~90 tok/s |
-| 10.5k ctx RP + 17 KB GBNF Turn 1 | — | **74.3 tok/s** (prefill **978.8 tok/s**) | — |
-| 11.0k ctx RP + 17 KB GBNF Turn 2 (10.5k KV hit) | — | **78.6 tok/s** (**0.9s TTFT**) | — |
+| Short chat (256 tok) — decode | 59.7 tok/s (`hit=52.5%`) | **69.5 tok/s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s (`dl=2.1`, `hit=67.2%`) |
+| Short chat — TTFT | 1.29 s | **0.53 s** | 0.81 s |
+| Short JSON (512 tok) — decode | 64.7 tok/s (`hit=64.3%`) | **78.9 tok/s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s (`dl=2.3`, `hit=78.7%`) |
+| Short JSON — TTFT | 0.93 s | **0.58 s** | 0.91 s |
+| 10.5k ctx RP + 17 KB GBNF Turn 1 — prefill | 457.5 tok/s (23.06 s) | **1,020.7 tok/s** (10.40 s) | **1,056.7 tok/s** (10.07 s) |
+| 10.5k ctx RP + 17 KB GBNF Turn 1 — decode | 59.1 tok/s (`hit=59.8%`) | **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
+| 11.0k ctx RP + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT | 1.60 s | **0.83 s** | 0.84 s |
+| 11.0k ctx RP + 17 KB GBNF Turn 2 — decode | 61.4 tok/s (`hit=62.3%`) | **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+
+With matched lossy tail-skip (`rts4` vs `defer-rank 4`), `basalt-turing` is **+16–32% faster on decode**, **2.2× faster on 10.5k prefill**, and **1.9× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`defer-rank 4`) on JSON (+5%), 10.5k RP Turn 1 (+6% decode, 2.3× prefill), and 11.0k RP Turn 2 (+4% decode, 1.9× TTFT).
 
 ## Tried and dropped
 
 | Idea | Result |
 |---|---|
-| DFlash 2 drafter (`--spec 8`) | 37.8–43.7 tok/s on chat/prose; 8-layer drafter steals ~0.8–1.0 GiB from the 6 GiB expert cache and 9-token verify windows blow up distinct CPU MoE misses |
+| DFlash 2 drafter (`--spec 8`) | 37.8–43.7 tok/s on chat/prose; 401.5 MiB drafter + workspace shrinks the 6 GiB expert cache and 9-token verify windows blow up distinct CPU MoE misses |
 | `mid_chain` fused decode | Requires Hopper `sm_90` TMA + 101 KiB smem (`sm_75` hardware cap is 64 KiB) |
 | `dec_moe_glue_ok` fused router+HC | Only applies to `NE == 512 && K == 10` (Qwen4-35B-A3B is `256 / 8`) |
 | `ik_llama.cpp` `_R4` weight repacking | Requires a second 11.4 GB RAM copy; GPU cache requires standard GGML block layout |

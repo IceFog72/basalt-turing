@@ -54,13 +54,12 @@ python serve/server.py \
 
 ## Verified RTX 2060 6 GiB Results
 
-Hardware: RTX 2060 6 GiB (`sm_75`, PCIe 3.0 x16 @ 13.1 GB/s, ~19% / ~2,040 expert slots in VRAM) + Ryzen 7 2700X (Zen+, AVX2, `pool=7`) + `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt` (MTP attached) + standalone `Q8_0` `--ple-gguf` (`--ple-io direct --kv nvfp4 --max-context 96000 --vram-reserve-mib 128`):
+Hardware: RTX 2060 6 GiB (`sm_75`, PCIe 3.0 x16 @ 13.1 GB/s, ~19% / ~2,040 expert slots in VRAM) + Ryzen 7 2700X (Zen+, AVX2, `pool=7`) + `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt` (MTP attached) + standalone `Q8_0` `--ple-gguf` (`--ple-io direct --kv nvfp4 --max-context 96000 --vram-reserve-mib 128`, `temperature=0.0`, SSE streaming):
 
-| Workload | Drafter & Flags | Context | Prefill (tok/s) | Decode (tok/s) | Accept / DL | VRAM Hit |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Chat (256 tok, greedy) | MTP `--spec 3 --route-tail-skip 4` | ~50 | 95 | **68.3** | 65% / 2.0 | 80.0% |
-| JSON (512 tok, greedy) | MTP `--spec 3 --route-tail-skip 4` | ~50 | 90 | **80.7** | 74% / 2.3 | 89.8% |
-| RP + 17 KB GBNF Turn 1 | MTP `--spec 3 --route-tail-skip 4` | 10,561 | **978.8** | **74.3** | 72% / 2.3 | 88.5% |
-| RP + 17 KB GBNF Turn 2 (KV hit) | MTP `--spec 3 --route-tail-skip 4` | 11,043 (10,556c) | 583.2 (0.9s TTFT) | **78.6** | 75% / 2.5 | 88.1% |
-| Chat / JSON (lossless) | MTP `--spec 2` (no tail-skip) | ~50 | ~90 | 51.1 / 58.2 | ~73% / 1.8 | ~82% |
-| `basalt-bench` conv / struct / prose | DFlash2 `--spec 8` (pre-MTP) | 16,384 | — | 43.7 / 68.3 / 42.3 | 55–90% | ~19% |
+| Workload | PolyStrata (MTP, `defer-rank 4`) | basalt-turing (MTP `--spec 3`, `rts4`) | basalt-turing (MTP `--spec 3`, lossless) |
+|---|---:|---:|---:|
+| Short chat (256 tok) — decode / TTFT | 59.7 tok/s / 1.29 s | **69.5 tok/s** / **0.53 s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s / 0.81 s (`dl=2.1`, `hit=67.2%`) |
+| Short JSON (512 tok) — decode / TTFT | 64.7 tok/s / 0.93 s | **78.9 tok/s** / **0.58 s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s / 0.91 s (`dl=2.3`, `hit=78.7%`) |
+| 10.5k ctx RP + 17 KB GBNF Turn 1 — prefill / decode | 457.5 / 59.1 tok/s | **1,020.7** / **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | **1,056.7** / 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
+| 11.0k ctx RP + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT / decode | 1.60 s / 61.4 tok/s | **0.83 s** / **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 0.84 s / 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+| `basalt-bench` conv / struct / prose (DFlash2 `--spec 8`, 16k ctx) | — | 43.7 / 68.3 / 42.3 tok/s | — |
