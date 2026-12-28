@@ -161,8 +161,34 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 if (t.off + t.bytes > dense_in) { err = "mtp: the dense index names bytes past the dense section: " + t.name; return false; }
                 from.push_back(t.off);
                 const bool hc = is_hc8_matrix(t);
-                if (hc) {   // the 8-bit copy from the model file's table
+                const bool hc_inject = !hc && t.kind == "bf16" &&
+                                       t.name.find("hyper_connection") != std::string::npos &&
+                                       t.name.find("block_inject_weight") != std::string::npos &&
+                                       (uint64_t) t.rows * (uint64_t) t.cols * 2 == t.bytes;
+                auto adopt_from_file = [&]() -> const void* {
+                    std::vector<uint8_t> raw;
+                    FileRange fr = files.dense;
+                    fr.offset += t.off;
+                    fr.bytes = t.bytes;
+                    if (!read_file(fr, raw) || raw.size() != t.bytes) return nullptr;
+                    uint16_t* tmp = nullptr;
+                    const void* key = nullptr;
+                    if (cudaMalloc((void**) &tmp, t.bytes) == cudaSuccess) {
+                        if (cudaMemcpy(tmp, raw.data(), t.bytes, cudaMemcpyHostToDevice) == cudaSuccess)
+                            key = basalt::kernels::hc8_adopt(tmp, (int) t.rows, (int) t.cols);
+                        cudaFree(tmp);
+                    }
+                    return key;
+                };
+                if (hc) {   // the 8-bit copy from the model file's table (or quantize on the fly if attached without hc8)
                     t.dev = hc8_table_adopt("mtp." + t.name, nullptr, (int) t.rows, (int) t.cols, plan);
+                    if (t.dev == nullptr) t.dev = adopt_from_file();
+                    if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
+                    staged += t.bytes;
+                    continue;
+                }
+                if (hc_inject && hc8_find("mtp." + t.name, (int) t.rows, (int) t.cols) == nullptr) {
+                    t.dev = adopt_from_file();
                     if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
                     staged += t.bytes;
                     continue;
@@ -187,7 +213,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         if (hc8_out) {
             (void) cudaMemset(dense_, 0, (size_t) dense_size);   // the gaps between the matrices read as zero
             for (size_t i = 0; i < tensors_.size(); ++i) {
-                if (is_hc8_matrix(tensors_[i])) continue;
+                if (is_hc8_matrix(tensors_[i]) || tensors_[i].dev != nullptr) continue;
                 LoadItem it;
                 it.file = dense_file;
                 it.off = files.dense.offset + from[i];
@@ -452,8 +478,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     const uint16_t* w = bf16(n.c_str());
                     if (w == nullptr) return true;
                     if (hc8_table_adopt("mtp." + n, w, rows, cols, plan) == nullptr) {
-                        err = "mtp: no 8-bit copy of " + n;
-                        return false;
+                        // attached MTP without prebuilt hc8 entries: input_mix_* already adopted via hc8_adopt;
+                        // block_inject_weight stays bf16 in dense_
+                        return true;
                     }
                     return true;
                 };
