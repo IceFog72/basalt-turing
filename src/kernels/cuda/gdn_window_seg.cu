@@ -90,6 +90,17 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#if defined(BASALT_TURING)
+    if (n_tok <= 4 && a.tree_parent == nullptr && (a.n_embd == 2048 || a.n_embd == 2560)) {
+        const bool two = n_tok <= 2;
+        if (a.n_embd == 2048)
+            launch_pdl(two ? turing_rec_split_kernel<2, 8> : turing_rec_split_kernel<4, 8>, grid, block, 0, s, a, n_tok);
+        else
+            launch_pdl(two ? turing_rec_split_kernel<2, 10> : turing_rec_split_kernel<4, 10>, grid, block, 0, s, a, n_tok);
+        check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
+        return;
+    }
+#endif
     by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }

@@ -152,11 +152,22 @@ template <int N> __device__ __forceinline__ void cp_wait() {
 #endif
 }
 
+__device__ __forceinline__ uint32_t wg_bf16x2_to_f16x2(uint32_t v) {
+    const float lo = __uint_as_float(v << 16);
+    const float hi = __uint_as_float(v & 0xffff0000u);
+    const __half2 h = __float22half2_rn(make_float2(lo, hi));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
 __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                     unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    const uint32_t a[4] = {a0, a1, a2, a3};
-    basalt::turing::mma_16816_f32_bf16(d, a, b0, b1);
+    const uint32_t ah[4] = {
+        wg_bf16x2_to_f16x2(a0),
+        wg_bf16x2_to_f16x2(a1),
+        wg_bf16x2_to_f16x2(a2),
+        wg_bf16x2_to_f16x2(a3),
+    };
+    basalt::turing::mma_16816_f32_f16(d, ah, wg_bf16x2_to_f16x2(b0), wg_bf16x2_to_f16x2(b1));
 #else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                  "{%0, %1, %2, %3};"
