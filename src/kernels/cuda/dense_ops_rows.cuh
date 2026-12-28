@@ -122,9 +122,24 @@ __global__ void swiglu_clamped_q8_1_kernel(const float* g, const float* u, float
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
 constexpr int RD_T = 16, RD_N = 48;
 __device__ __forceinline__ unsigned tf32_of(float f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return basalt::turing::cvt_rna_tf32_f32(f);
+#else
     unsigned r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
     return r;
+#endif
+}
+
+__device__ __forceinline__ void rd_mma_tf32(float (&acc)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                            unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::mma_1688_tf32(acc, a0, a1, a2, a3, b0, b1);
+#else
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -145,12 +160,8 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #pragma unroll
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
-            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                         : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
-            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+            rd_mma_tf32(acc[j], l0, l1, l2, l3, wv << 16, wv & 0xFFFF0000u);
+            rd_mma_tf32(acc[j], a0, a1, a2, a3, wv << 16, wv & 0xFFFF0000u);
         }
     }
 #pragma unroll
@@ -168,7 +179,26 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 // Each output runs the kernel above's chain (the same tf32 terms and mma steps in k order), so the results are the same bits.
 constexpr int RT_W = 4, RT_KC = 128, RT_XS = RT_KC + 8, RT_WS = RT_KC + 8;
 __device__ __forceinline__ void rt_cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#endif
+}
+__device__ __forceinline__ void rt_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_commit();
+#else
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void rt_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_wait_group<N>();
+#else
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+#endif
 }
 __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                                         float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -189,16 +219,16 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
             const int r = q / (RT_KC / 8), k8 = (q % (RT_KC / 8)) * 8;
             rt_cp16(&ws[buf][r][k8], w + min(nb + r, N - 1) * K + k0 + k8);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
+        rt_cp_commit();
     };
     float acc[4] = {};
     load(0, 0);
     for (int kc = 0; kc < nkc; ++kc) {
         if (kc + 1 < nkc) {
             load((kc + 1) & 1, kc + 1);
-            asm volatile("cp.async.wait_group 1;\n" ::);
+            rt_cp_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::);
+            rt_cp_wait<0>();
         }
         __syncthreads();
         const int buf = kc & 1;
@@ -213,12 +243,8 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                             : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+                rd_mma_tf32(acc, l0, l1, l2, l3, wv << 16, wv & 0xFFFF0000u);
+                rd_mma_tf32(acc, a0, a1, a2, a3, wv << 16, wv & 0xFFFF0000u);
             }
         }
         __syncthreads();
@@ -266,22 +292,22 @@ __device__ __forceinline__ void f32_rows_dot_cpasync_stage(const float* __restri
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        rt_cp_commit();
     }
 
     float acc[RT][RN] = {};
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
-        if (rem_after == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
-        else if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (rem_after == 2) rt_cp_wait<2>();
+        else if (rem_after == 1) rt_cp_wait<1>();
+        else rt_cp_wait<0>();
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            rt_cp_commit();
         }
 
         if constexpr (std::is_same_v<W, uint16_t>) {
@@ -427,10 +453,39 @@ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+#else
+__global__ void __launch_bounds__(128)
+#endif
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // sm_75: no thread-block clusters or bf16 MMA; rank 0 computes the full K per (token, head) cleanly in FP32.
+    if (blockIdx.z != 0) return;
+    const int tid = threadIdx.x;
+    const int64_t tile0 = (int64_t) blockIdx.x * GP_TT;
+    for (int idx = tid; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const In* xr = x + t * K;
+        const uint16_t* wa = w + (int64_t) h * K;
+        const uint16_t* wb = w + (int64_t) (GP_HV + h) * K;
+        float a = 0.f, b = 0.f;
+        for (int64_t k = 0; k < K; ++k) {
+            float xv;
+            if constexpr (sizeof(In) == 4) xv = xr[k];
+            else xv = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(xr)[k]);
+            a = fmaf(xv, __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(wa)[k]), a);
+            b = fmaf(xv, __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(wb)[k]), b);
+        }
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+#else
     namespace cg = cooperative_groups;
     constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
@@ -532,6 +587,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#endif
 }
 
 }  // namespace

@@ -36,8 +36,14 @@ struct SlicedCfg {
 };
 
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if constexpr (N == 16) basalt::turing::cp_async_16(smem, gmem);
+    else if constexpr (N == 8) basalt::turing::cp_async_8(smem, gmem);
+    else basalt::turing::cp_async_4(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
 
 // One block's 16 rows: tile `tile` of the call's tiles.

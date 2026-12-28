@@ -6,6 +6,7 @@
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#include "turing/turing_hmma.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -118,33 +119,68 @@ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const int a[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int b[2] = {(int) b0, (int) b1};
+    basalt::turing::mma_16832_s32_s8(c, a, b);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) n;
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) phase;
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) bytes;
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) dst; (void) map; (void) k; (void) row; (void) bar;
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_4(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
+#endif
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
@@ -223,7 +259,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -325,7 +363,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
@@ -819,6 +859,29 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
     return r;
 }
 
+#if defined(BASALT_TURING)
+namespace {
+struct TuringI8Epi {
+    void* dst;
+    int64_t ld;
+    const float* a_sc;
+    const float* w_sc;
+    int epi;
+    __device__ __forceinline__ void operator()(int tok, int row, int acc) const {
+        const float v = __fmul_rn(__fmul_rn((float) acc, a_sc[tok]), w_sc[row]);
+        if (epi == (int) Epilogue::Store) {
+            static_cast<float*>(dst)[(int64_t) tok * ld + row] = v;
+        } else if (epi == (int) Epilogue::Add) {
+            auto* p = static_cast<float*>(dst) + (int64_t) tok * ld + row;
+            *p = __fadd_rn(*p, v);
+        } else {
+            static_cast<__nv_bfloat16*>(dst)[(int64_t) tok * ld + row] = __float2bfloat16_rn(v);
+        }
+    }
+};
+}  // namespace
+#endif
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
                     void* ws, size_t ws_bytes, const float* act_scales) {
     if (tokens <= 0 || nseg < 1) return;
@@ -832,6 +895,21 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         if (nseg != 1) { basalt::log::error("basalt", "i8 gemm: bit-plane segment must be single"); std::exit(1); }
         return gemm_planes_dispatch(seg[0], w_cols, act, tokens, epi, st, act_scales, raster_group((int) ((tokens + 127) / 128)));
     }
+#if defined(BASALT_TURING)
+    (void) ws; (void) ws_bytes;
+    const float* a_sc = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
+    const auto* a_codes = static_cast<const int8_t*>(act);
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        const float* w_sc = s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols);
+        const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) ((s.rows + 63) / 64));
+        basalt::turing::hmma::i8_gemm_kernel<<<grid, 128, 0, st>>>(
+            a_codes, static_cast<const int8_t*>(s.w), (int) tokens, (int) s.rows, (int) w_cols,
+            TuringI8Epi{s.dst, s.ld_dst, a_sc, w_sc, (int) epi});
+    }
+    ck("gemm");
+    return;
+#else
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
@@ -846,6 +924,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         launch<Big16>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
     else
         launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+#endif
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,

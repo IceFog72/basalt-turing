@@ -4,6 +4,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/throw.hpp"
+#include "turing/turing_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -38,8 +39,12 @@ __device__ __forceinline__ void quant_group(int64_t r, int b, int cols, int64_t 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        c = basalt::turing::cvt_rn_satfinite_e2m1x2_f32(v[2 * j + 1] * inv, v[2 * j] * inv);
+#else
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));
+#endif
         w2[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
     *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w2[0], w2[1]);

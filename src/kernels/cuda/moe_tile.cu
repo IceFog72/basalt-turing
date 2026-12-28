@@ -10,6 +10,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
+#if defined(BASALT_TURING)
+#include "turing/turing_nvfp4.cuh"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -279,11 +282,168 @@ void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y
 
 }  // namespace
 
+#if defined(BASALT_TURING)
+// Unpack 16 f16 activations from xh_pos split-pair layout (word j holds (v[j], v[j+8])) into sequential __half[16].
+__device__ __forceinline__ void turing_unpack_act16(const uint16_t* row_ptr, int k_idx, __half* dst16) {
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(row_ptr + k_idx);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&p[j]);
+        dst16[j] = __low2half(h2);
+        dst16[j + 8] = __high2half(h2);
+    }
+}
+
+template<bool GU>
+__global__ __launch_bounds__(128) void turing_moe_tile_nvfp4_kernel(
+    xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X, uint16_t* __restrict__ H, float* __restrict__ out) {
+    constexpr int BT = 64, BR = 64, BK = 32, DS = 40;
+    __shared__ int s_t[3];
+    if (threadIdx.x < 32) xt::find_tile<BT>(P, (int) blockIdx.x, s_t);
+    __syncthreads();
+    const int gi = s_t[0], e0 = s_t[1], n = s_t[2];
+    if (gi < 0) return;
+
+    const int K = (int) (GU ? L.n_embd : L.n_ff);
+    const int out_rows = (int) (GU ? L.n_ff : L.n_embd);
+    const int row0 = (int) blockIdx.y * BR;
+    if (row0 >= out_rows) return;
+    const size_t w_row_bytes = GU ? L.gu_row : L.d_row;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const uint8_t* w0_base = GU ? blob : (blob + L.down_off);
+    const uint8_t* w1_base = GU ? (blob + L.up_off) : nullptr;
+
+    __shared__ __align__(16) __half sA[BT][DS];
+    __shared__ __align__(16) __half sW0[BR][DS];
+    __shared__ __align__(16) __half sW1[GU ? BR : 1][DS];
+    __shared__ int32_t tok_s[BT];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int g = lane >> 2, t = lane & 3;
+    if constexpr (GU) {
+        if (tid < n) tok_s[tid] = P.tok[e0 + tid];
+        __syncthreads();
+    }
+
+    const int a_lrow = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_lcol = (lane >> 4) * 8;
+    const int b_lrow = wn * 32 + (lane & 7);
+    const int b_lcol = ((lane >> 3) & 1) * 8;
+
+    float acc0[2][4][4] = {};
+    float acc1[GU ? 2 : 1][GU ? 4 : 1][4] = {};
+    const int r = tid >> 1;
+    const int k_sub = (tid & 1) * 16;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int k_idx = k0 + k_sub;
+        if (r < n) {
+            const uint16_t* arow = GU ? (X + (size_t) tok_s[r] * K) : (H + (size_t) (e0 + r) * K);
+            turing_unpack_act16(arow, k_idx, &sA[r][k_sub]);
+        } else {
+            *reinterpret_cast<uint4*>(&sA[r][k_sub]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sA[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+        }
+        if (row0 + r < out_rows) {
+            const int blk = k_idx >> 6, sb = (k_idx >> 4) & 3;
+            const uint8_t* bp0 = w0_base + (size_t) (row0 + r) * w_row_bytes + (size_t) blk * 36;
+            basalt::turing::nvfp4::dequant16_split(bp0 + 4 + sb * 8, bp0[sb], &sW0[r][k_sub]);
+            if constexpr (GU) {
+                const uint8_t* bp1 = w1_base + (size_t) (row0 + r) * w_row_bytes + (size_t) blk * 36;
+                basalt::turing::nvfp4::dequant16_split(bp1 + 4 + sb * 8, bp1[sb], &sW1[r][k_sub]);
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&sW0[r][k_sub]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sW0[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+            if constexpr (GU) {
+                *reinterpret_cast<uint4*>(&sW1[r][k_sub]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sW1[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                basalt::turing::hmma::ldsm_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], &sA[a_lrow + mt * 16][kk + a_lcol]);
+#pragma unroll
+            for (int mr = 0; mr < 4; ++mr) {
+                uint32_t b0, b1;
+                basalt::turing::hmma::ldsm_x2(b0, b1, &sW0[b_lrow + mr * 8][kk + b_lcol]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc0[mt][mr], af[mt], b0, b1);
+                if constexpr (GU) {
+                    basalt::turing::hmma::ldsm_x2(b0, b1, &sW1[b_lrow + mr * 8][kk + b_lcol]);
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc1[mt][mr], af[mt], b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float* tail = reinterpret_cast<const float*>(blob + L.bytes - 16);
+    const float sg = GU ? tail[0] : tail[2];
+    const float su = GU ? tail[1] : 0.0f;
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int rr = wm * 32 + mt * 16 + g + h * 8;
+            if (rr >= n) continue;
+#pragma unroll
+            for (int mr = 0; mr < 4; ++mr) {
+                const int c0 = row0 + wn * 32 + mr * 8 + 2 * t;
+                const int c1 = c0 + 1;
+                if constexpr (GU) {
+                    if (c0 < out_rows) {
+                        const float v = xt::swiglu(L, acc0[mt][mr][2 * h] * sg, acc1[mt][mr][2 * h] * su);
+                        const int hpos = (c0 & ~15) + ((c0 & 7) << 1) + ((c0 >> 3) & 1);
+                        H[(size_t) (e0 + rr) * out_rows + hpos] = __half_as_ushort(__float2half_rn(v));
+                    }
+                    if (c1 < out_rows) {
+                        const float v = xt::swiglu(L, acc0[mt][mr][2 * h + 1] * sg, acc1[mt][mr][2 * h + 1] * su);
+                        const int hpos = (c1 & ~15) + ((c1 & 7) << 1) + ((c1 >> 3) & 1);
+                        H[(size_t) (e0 + rr) * out_rows + hpos] = __half_as_ushort(__float2half_rn(v));
+                    }
+                } else {
+                    const size_t drow = (size_t) P.dst[e0 + rr];
+                    if (c0 < out_rows) out[drow * out_rows + c0] = acc0[mt][mr][2 * h] * sg;
+                    if (c1 < out_rows) out[drow * out_rows + c1] = acc0[mt][mr][2 * h + 1] * sg;
+                }
+            }
+        }
+    }
+}
+
+void turing_gate_up_nvfp4(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
+                          cudaStream_t s) {
+    const int ntiles = xt::max_tiles(p.pairs, n_expert, 64);
+    const dim3 grid((unsigned) ntiles, (unsigned) ((L.n_ff + 63) / 64));
+    turing_moe_tile_nvfp4_kernel<true><<<grid, 128, 0, s>>>(plan_of(p), L, xh, h, nullptr);
+}
+
+void turing_down_nvfp4(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y,
+                       cudaStream_t s) {
+    const int ntiles = xt::max_tiles(p.pairs, n_expert, 64);
+    const dim3 grid((unsigned) ntiles, (unsigned) ((L.n_embd + 63) / 64));
+    turing_moe_tile_nvfp4_kernel<false><<<grid, 128, 0, s>>>(plan_of(p), L, nullptr, const_cast<uint16_t*>(h), y);
+}
+#endif  // BASALT_TURING
+
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
     if (e.type == xt::kMxfp8) {
+#if defined(BASALT_TURING)
+        basalt::log::error("basalt", "moe gate_up_tile: MXFP8 requires Blackwell/Ampere hardware");
+        std::abort();
+#endif
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
                    reinterpret_cast<uint32_t*>(xh));
@@ -294,6 +454,12 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+#if defined(BASALT_TURING)
+    launch_rows_f16(x, rows, e.hidden, xh, s);
+    turing_gate_up_nvfp4(layout_of(e), e.n_expert, p, xh, h, s);
+    check("moe gate_up_tile");
+    return;
+#endif
     if (e.hidden == kOrnWidth) gate_up_nvfp4<kOrnWidth>(e, p, x, rows, xh, h, s);
     else gate_up_nvfp4<kHidden>(e, p, x, rows, xh, h, s);
     check("moe gate_up_tile");
@@ -304,6 +470,10 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     check_shape(e, p, "moe down_tile");
     const cudaStream_t s = (cudaStream_t) stream;
     if (e.type == xt::kMxfp8) {
+#if defined(BASALT_TURING)
+        basalt::log::error("basalt", "moe down_tile: MXFP8 requires Blackwell/Ampere hardware");
+        std::abort();
+#endif
         if (e.ff == 256) {
             if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);
             else if (p.pairs < kMxMid) mx_down_one<256, MxSmall<256>>(e, p, h, y, s);
@@ -318,6 +488,11 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
+#if defined(BASALT_TURING)
+    turing_down_nvfp4(layout_of(e), e.n_expert, p, h, y, s);
+    check("moe down_tile");
+    return;
+#endif
     if (e.ff == 256) {
         if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, s);
         else down_one<256, DownWide256>(e, p, h, y, s);
@@ -446,8 +621,12 @@ void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p
         if (ink) layout_gate_up_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s);
         else layout_gate_up_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, xh, h, s);
     } else {
+#if defined(BASALT_TURING)
+        turing_gate_up_nvfp4(L, n_expert, p, xh, h, s);
+#else
         if (ink) layout_gate_up_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, xh, h, s);
         else layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, xh, h, s);
+#endif
     }
     check("moe gate_up_layout");
 }
@@ -460,8 +639,12 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
         if (ink) layout_down_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
         else layout_down_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, h, y, s);
     } else {
+#if defined(BASALT_TURING)
+        turing_down_nvfp4(L, n_expert, p, h, y, s);
+#else
         if (ink) layout_down_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
         else layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, h, y, s);
+#endif
     }
     check("moe down_layout");
 }

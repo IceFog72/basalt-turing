@@ -1,5 +1,6 @@
 // src/kernels/cuda/logprobs.cu - a pick's log probability and its row's likeliest tokens (see the header).
 #include "basalt/kernels/logprobs.hpp"
+#include "turing/turing_compat.cuh"
 
 #include <cuda_runtime.h>
 

@@ -8,6 +8,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_mma.hpp"
+#include "turing/turing_compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -22,7 +23,11 @@ namespace {
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return ptx::smem_u32(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_16_z(dst, src, bytes);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 __device__ __forceinline__ void cp_commit() { ptx::cp_async_commit(); }
 __device__ __forceinline__ void cp_wait_all() { ptx::cp_async_wait<0>(); }
@@ -35,10 +40,14 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned a
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::mma_16816_f32_bf16(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 struct Segs {
@@ -320,7 +329,11 @@ struct SlicedStorage {
 };
 
 __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_16_z(dst, src, bytes);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 template <bool Packed>
 __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
@@ -389,7 +402,11 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 if constexpr (chunk_bytes == 16)
                     cp_async_cg(dst, src, 16);
                 else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                    basalt::turing::cp_async_8(dst, src);
+#else
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
+#endif
             }
         }
     };
@@ -410,7 +427,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             stage_codes(slot ^ 1, group_k0 + kGroupK);
             stage_x(slot ^ 1, group_k0 + kGroupK);
             cp_commit();
-            asm volatile("cp.async.wait_group 1;\n" ::);
+            ptx::cp_async_wait<1>();
         } else {
             cp_wait_all();
         }

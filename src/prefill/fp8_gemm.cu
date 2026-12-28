@@ -18,6 +18,7 @@
 // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
 // reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "turing/turing_hmma.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -92,38 +93,73 @@ __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
 // m16n8k32 e4m3 x e4m3 -> f32, block-scaled with both scales 0x7f (2^0): the raw dot product at full accumulate rate
 __device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
                                          unsigned a3, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) c0; (void) c1; (void) c2; (void) c3; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    asm volatile("trap;");
+#else
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z), "h"(z));
+#endif
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) n;
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) phase;
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) bytes;
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) dst; (void) map; (void) k; (void) row; (void) bar;
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+#endif
 }
 // The tile at `src` out to the map at (c0, c1); stores_read waits until every store issued has read its tile (the block
 // may then end, or reuse the memory).
 __device__ __forceinline__ void tma_store2d(const TmaDesc* map, int c0, int c1, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) map; (void) c0; (void) c1; (void) src;
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];" ::"l"(map), "r"(c0), "r"(c1), "r"(su(src))
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void stores_read() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.commit_group;" ::: "memory");
     asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+#endif
 }
 // 16 bytes to shared memory, the first `n` of them from src and zeros after
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
@@ -507,12 +543,52 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 }
 }  // namespace
 
+#if defined(BASALT_TURING)
+namespace {
+struct TuringFp8Epi {
+    void* dst;
+    int64_t ld;
+    const float* a_scale;
+    const float* w_scale;
+    int epi;
+    __device__ __forceinline__ void operator()(int tok, int row, float v) const {
+        const float ws = w_scale ? *w_scale : 1.0f;
+        const float s = v * a_scale[tok] * ws;
+        if (epi == (int) Epilogue::Store) {
+            static_cast<float*>(dst)[(int64_t) tok * ld + row] = s;
+        } else if (epi == (int) Epilogue::Add) {
+            static_cast<float*>(dst)[(int64_t) tok * ld + row] += s;
+        } else if (epi == (int) Epilogue::StoreBf16) {
+            static_cast<__nv_bfloat16*>(dst)[(int64_t) tok * ld + row] = __float2bfloat16_rn(s);
+        } else {
+            auto* p = static_cast<__nv_bfloat16*>(dst) + (int64_t) tok * ld + row;
+            *p = __float2bfloat16_rn(__bfloat162float(*p) + s);
+        }
+    }
+};
+}  // namespace
+#endif
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+#if defined(BASALT_TURING)
+    const float* a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+    const auto* a_codes = static_cast<const uint8_t*>(act);
+    const cudaStream_t st = (cudaStream_t) stream;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        const dim3 grid((unsigned) ((rows + 63) / 64), (unsigned) ((s.rows + 63) / 64));
+        basalt::turing::hmma::e4m3_gemm_kernel<<<grid, 128, 0, st>>>(
+            a_codes, s.w, (int) rows, (int) s.rows, (int) w_cols,
+            TuringFp8Epi{s.dst, s.ld_dst, a_scale, s.w_scale, (int) epi});
+    }
+    ck("gemm");
+    return;
+#else
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
@@ -554,6 +630,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     else
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
     ck("gemm");
+#endif
 }
 
 void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale, const void* act, int64_t rows, void* dst,

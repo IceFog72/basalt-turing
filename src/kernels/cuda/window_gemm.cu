@@ -261,7 +261,12 @@ int resident(const Kernel& k) {
 int f8_warps(const Call& c) {
     int64_t tiles = 0;
     for (int i = 0; i < c.n; ++i) tiles += (c.m[i].rows + 15) / 16;
+#if defined(BASALT_TURING)
+    // sm_75: KW=8, NT=8 exceeds 64 KiB dynamic smem; cap at 4 for all T so rows remain bitwise identical across T.
+    if (c.K % 512 == 0 && tiles < 512) return 4;
+#else
     if (c.K % 512 == 0 && tiles < 512) return 8;
+#endif
     return c.K % 256 == 0 ? 4 : 2;
 }
 

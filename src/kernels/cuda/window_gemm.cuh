@@ -18,6 +18,7 @@
 #pragma once
 
 #include "basalt/kernels/narrow_bf16.cuh"
+#include "turing/turing_compat.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
@@ -90,52 +91,101 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
 }
 
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if constexpr (N == 16) basalt::turing::cp_async_16(smem, gmem);
+    else if constexpr (N == 8) basalt::turing::cp_async_8(smem, gmem);
+    else basalt::turing::cp_async_4(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     if constexpr (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
     else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) parity;
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(smem_u32(b)), "r"(parity) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) bytes;
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) dst; (void) map; (void) c0; (void) c1; (void) b;
+#else
     // The activation rows feed every output tile. Give the streamed weight codes lower L2 priority.
     uint64_t policy;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
                  "[%0], [%1, {%2, %3}], [%4], %5;"
                  ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)), "l"(policy) : "memory");
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) dst; (void) src; (void) bytes; (void) b;
+#else
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)) : "memory");
+#endif
 }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+template <int N> __device__ __forceinline__ void cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_wait_group<N>();
+#else
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                     unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const uint32_t a[4] = {a0, a1, a2, a3};
+    basalt::turing::mma_16816_f32_bf16(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                  "{%0, %1, %2, %3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
     const float f1 = __int_as_float(0x4B000000 | (((x >> 8) ^ 0x80u) & 0xffu)) - 8388736.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return basalt::turing::cvt_rn_bf16x2_f32(f1, f0);
+#else
     unsigned h;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
     return h;
+#endif
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    return basalt::turing::cvt_rn_bf16x2_f32(fa.y * fb.y, fa.x * fb.x);
+#else
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
@@ -287,12 +337,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         if constexpr (!TM) cp_commit();
     };
     if constexpr (TM) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int j = 0; j < kStages; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
         __syncthreads();
+#endif
     }
 
 #pragma unroll

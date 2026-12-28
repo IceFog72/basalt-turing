@@ -8,6 +8,7 @@
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#include "turing/turing_compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -59,9 +60,13 @@ __device__ __forceinline__ float ex2(float x) {
     return y;
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return basalt::turing::cvt_rn_bf16x2_f32(hi, lo);
+#else
     uint32_t out;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(__float_as_uint(hi)), "r"(__float_as_uint(lo)));
     return out;
+#endif
 }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
@@ -76,20 +81,55 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const uint32_t a[4] = {a0, a1, a2, a3};
+    basalt::turing::mma_16816_f32_bf16(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // Exact FP32 warp-shuffle replacement for m16n8k8.row.col.f32.tf32.tf32.f32 (sm_75 has no TF32 MMA).
+    const int g = threadIdx.x & 28;
+    const int t = threadIdx.x & 3;
+    const float fa0 = __uint_as_float(a0), fa1 = __uint_as_float(a1);
+    const float fa2 = __uint_as_float(a2), fa3 = __uint_as_float(a3);
+    const float fb0 = __uint_as_float(b0), fb1 = __uint_as_float(b1);
+    float s0 = c[0], s1 = c[1], s2 = c[2], s3 = c[3];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        const float A0 = __shfl_sync(0xffffffffu, fa0, g | kk);
+        const float A1 = __shfl_sync(0xffffffffu, fa1, g | kk);
+        const float A2 = __shfl_sync(0xffffffffu, fa2, g | kk);
+        const float A3 = __shfl_sync(0xffffffffu, fa3, g | kk);
+        const float B0e = __shfl_sync(0xffffffffu, fb0, ((t * 2) << 2) | kk);
+        const float B0o = __shfl_sync(0xffffffffu, fb0, ((t * 2 + 1) << 2) | kk);
+        const float B1e = __shfl_sync(0xffffffffu, fb1, ((t * 2) << 2) | kk);
+        const float B1o = __shfl_sync(0xffffffffu, fb1, ((t * 2 + 1) << 2) | kk);
+        s0 = fmaf(A0, B0e, s0); s1 = fmaf(A0, B0o, s1);
+        s2 = fmaf(A1, B0e, s2); s3 = fmaf(A1, B0o, s3);
+        s0 = fmaf(A2, B1e, s0); s1 = fmaf(A2, B1o, s1);
+        s2 = fmaf(A3, B1e, s2); s3 = fmaf(A3, B1o, s3);
+    }
+    c[0] = s0; c[1] = s1; c[2] = s2; c[3] = s3;
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_16_z(dst, src, bytes);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 // FP32 or BF16 activations (a dense prompt chunk passes BF16 rows, a caller on the FP32 path FP32)
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
@@ -295,9 +335,16 @@ template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
 }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) count;
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) parity;
+#else
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
@@ -306,12 +353,21 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
                  "}" ::"r"(smem_addr(b)),
                  "r"(parity)
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
@@ -501,6 +557,131 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
     const int chunks = (slice_T + CK - 1) / CK;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // sm_75 has no hardware mbarrier: synchronize producer and consumers per chunk with __syncthreads().
+    // Run the producer's copy for chunk c, sync, then the consumers' math on chunk c, sync.
+    // Because `consume` keeps state/prev in registers across chunks, run one chunk at a time via a shared helper loop.
+    constexpr int C = conv_channels<HK, HV>();
+    constexpr int PER_ROW = DV * (int) sizeof(In) / 16, EL = 16 / (int) sizeof(In);
+    constexpr int MT = S / 16;
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const int t_end = t0 + slice_T;
+
+    const int g = lane / 4, t = lane & 3;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int col = warp * 8 + t * 2;
+    float st[MT][4];
+    float w0[4], w1[4];
+    float2 last = make_float2(0.0f, 0.0f);
+    if (warp < NC) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int key = m * 16 + g, v = head * S + vstart + col;
+            const float2 a = *reinterpret_cast<const float2*>(state + key * rs + v);
+            const float2 b = *reinterpret_cast<const float2*>(state + (key + 8) * rs + v);
+            st[m][0] = a.x; st[m][1] = a.y; st[m][2] = b.x; st[m][3] = b.y;
+        }
+        const int ch = 2 * HK * S + head * S + vstart + col;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { w0[i] = conv_w[ch * 4 + i]; w1[i] = conv_w[(ch + 1) * 4 + i]; }
+        if (g >= 5) {
+            if (t0 > 0) last = ld2(qkv + (int64_t) (t0 + g - 8) * C + ch);
+            else last = make_float2(hist[ch * 3 + g - 5], hist[(ch + 1) * 3 + g - 5]);
+        }
+    }
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int slot = chunk % ST;
+        if (warp == NC) {
+            Stage<In, DV>& sg = sm.stage[slot];
+            const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
+            uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
+#pragma unroll
+            for (int i = lane; i < (int) (sizeof(QkTile) / 16); i += 32) cp16(qd + i, qs + i, 16);
+            const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
+            uint4* cd = reinterpret_cast<uint4*>(&sg.control);
+#pragma unroll
+            for (int i = lane; i < (int) (sizeof(ControlTile) / 16); i += 32) cp16(cd + i, cs + i, 16);
+#pragma unroll
+            for (int i = lane; i < CK * PER_ROW; i += 32) {
+                const int row = i / PER_ROW, ccol = (i % PER_ROW) * EL, tt = t0 + chunk * CK + row;
+                cp16(sg.value + value_index<DV>(row, ccol), vsrc + (int64_t) (tt < t_end ? tt : 0) * C + ccol,
+                     tt < t_end ? 16 : 0);
+            }
+        }
+        __syncthreads();
+        if (warp < NC) {
+            float2 prev[3];
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+                prev[i] = make_float2(__shfl_sync(0xffffffffu, last.x, (5 + i) * 4 + t),
+                                      __shfl_sync(0xffffffffu, last.y, (5 + i) * 4 + t));
+            const Stage<In, DV>& sg = sm.stage[slot];
+            const ControlTile& p = sg.control;
+            float hist_acc[4] = {}, pred[4] = {};
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                unsigned ka[4], qa[4];
+                load_bf16_a(sg.qk.k, m * 16, lane, ka);
+                load_bf16_a(sg.qk.q, m * 16, lane, qa);
+                const unsigned b0 = movmatrix_t(pack_bf16x2(st[m][0], st[m][1]));
+                const unsigned b1 = movmatrix_t(pack_bf16x2(st[m][2], st[m][3]));
+                mma_bf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
+                mma_bf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+            }
+            float2 x[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = g - 3 + i;
+                x[i] = row >= 0 ? ld2(sg.value + value_index<DV>(row, col))
+                                : (row == -3 ? prev[0] : (row == -2 ? prev[1] : prev[2]));
+                x[4 + i] = ld2(sg.value + value_index<DV>(g + 5 + i, col));
+            }
+            last = x[7];
+            const bool live0 = chunk * CK + g < slice_T, live1 = chunk * CK + g + 8 < slice_T;
+            const float v00 = live0 ? conv_silu<In>(x[0].x, x[1].x, x[2].x, x[3].x, w0) : 0.0f;
+            const float v01 = live0 ? conv_silu<In>(x[0].y, x[1].y, x[2].y, x[3].y, w1) : 0.0f;
+            const float v10 = live1 ? conv_silu<In>(x[4].x, x[5].x, x[6].x, x[7].x, w0) : 0.0f;
+            const float v11 = live1 ? conv_silu<In>(x[4].y, x[5].y, x[6].y, x[7].y, w1) : 0.0f;
+            const float r[4] = {v00 - p.prefix[g] * pred[0], v01 - p.prefix[g] * pred[1],
+                                v10 - p.prefix[g + 8] * pred[2], v11 - p.prefix[g + 8] * pred[3]};
+            float d[4] = {};
+            matrix_x(d, p.solve, r, lane);
+            hist_acc[0] *= p.prefix[g]; hist_acc[1] *= p.prefix[g];
+            hist_acc[2] *= p.prefix[g + 8]; hist_acc[3] *= p.prefix[g + 8];
+            matrix_x(hist_acc, p.mqk, d, lane);
+            {
+                const int t_rel = chunk * CK + g;
+                __nv_bfloat16* o = y + ((int64_t) t_rel * HV + head) * S + vstart + col;
+                if (live0) *reinterpret_cast<__nv_bfloat162*>(o) = __floats2bfloat162_rn(hist_acc[0] * scale, hist_acc[1] * scale);
+                if (live1)
+                    *reinterpret_cast<__nv_bfloat162*>(o + (int64_t) 8 * HV * S) =
+                        __floats2bfloat162_rn(hist_acc[2] * scale, hist_acc[3] * scale);
+            }
+            const unsigned db0 = movmatrix_t(pack_bf16x2(d[0] * p.suffix[g], d[1] * p.suffix[g]));
+            const unsigned db1 = movmatrix_t(pack_bf16x2(d[2] * p.suffix[g + 8], d[3] * p.suffix[g + 8]));
+            const float decay = p.prefix[CK - 1];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                st[m][0] *= decay; st[m][1] *= decay; st[m][2] *= decay; st[m][3] *= decay;
+                unsigned af[4];
+                load_bf16_at(sg.qk.k, m * 16, lane, af);
+                mma_bf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
+            }
+        }
+        __syncthreads();
+    }
+    if (warp < NC) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int key = m * 16 + g, v = head * S + vstart + col;
+            *reinterpret_cast<float2*>(state + key * rs + v) = make_float2(st[m][0], st[m][1]);
+            *reinterpret_cast<float2*>(state + (key + 8) * rs + v) = make_float2(st[m][2], st[m][3]);
+        }
+    }
+#else
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int i = 0; i < ST; ++i) {
@@ -512,6 +693,7 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
     __syncthreads();
     if (warp == NC) produce<In, HK, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, t0, slice_T, lane);
     else consume<In, HK, HV, DV>(sm, state, hist, qkv, conv_w, y, head, vstart, chunks, t0, slice_T, warp, lane);
+#endif
 }
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }

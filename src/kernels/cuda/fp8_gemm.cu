@@ -3,6 +3,7 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+#include "turing/turing_hmma.cuh"
 #include "sm_count_cache.hpp"
 
 #include <cuda.h>
@@ -92,7 +93,29 @@ int device_sm_count() {
     });
 }
 
+#if defined(BASALT_TURING)
+namespace {
+struct TuringFp8LinearEpi {
+    float* y;
+    const float* xs;
+    const __nv_bfloat16* ws;
+    int rows;
+    __device__ __forceinline__ void operator()(int tok, int row, float v) const {
+        y[(int64_t)tok * rows + row] = v * xs[tok] * __bfloat162float(ws[row]);
+    }
+};
+}  // namespace
+#endif
+
 void gemm(const Fp8A8Gemm& g, LinearF32Output out, cudaStream_t s) {
+#if defined(BASALT_TURING)
+    const dim3 grid((unsigned)((g.tokens + 63) / 64), (unsigned)((g.rows + 63) / 64));
+    basalt::turing::hmma::e4m3_gemm_kernel<<<grid, 128, 0, s>>>(
+        g.x, g.w, g.tokens, g.rows, g.k,
+        TuringFp8LinearEpi{out.data, g.x_scales, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows});
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    return;
+#else
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
@@ -107,6 +130,7 @@ void gemm(const Fp8A8Gemm& g, LinearF32Output out, cudaStream_t s) {
             launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
+#endif
 }
 
 void check(const Fp8A8Gemm& g) {

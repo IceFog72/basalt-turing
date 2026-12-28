@@ -11,6 +11,23 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 
+#if defined(BASALT_TURING)
+namespace basalt::kernels::stq_detail {
+void stq_prompt_mxfp8_prepare_device() {}
+void stq_prompt_mxfp8_gemm(const StqDenseMat&, const void*, bool, float*, int64_t, int, const StqPromptScratch&, cudaStream_t) {
+    basalt::throw_runtime("stq_prompt_mxfp8: MXFP8 tensor-core path requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
+}
+void stq_prompt_mxfp8_swiglu(const StqDenseMat&, const StqDenseMat&, const void*, bool, float*, uint16_t*, int,
+                             const StqPromptScratch&, cudaStream_t) {
+    basalt::throw_runtime("stq_prompt_mxfp8: MXFP8 tensor-core path requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
+}
+void stq_prompt_mxfp8_mlp(const StqDenseMat&, const StqDenseMat&, const StqDenseMat&, const void*, bool, const float*,
+                          float, float*, int64_t, int, const StqPromptScratch&, cudaStream_t) {
+    basalt::throw_runtime("stq_prompt_mxfp8: MXFP8 tensor-core path requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
+}
+}  // namespace basalt::kernels::stq_detail
+#else
+
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -753,3 +770,4 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
 }
 
 }  // namespace basalt::kernels::stq_detail
+#endif  // BASALT_TURING

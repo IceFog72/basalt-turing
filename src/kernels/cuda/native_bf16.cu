@@ -480,6 +480,7 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
     const int64_t ldy = hi ? ldy1 : ldy0;
     const int n_out = hi ? n1 : n0;
     const int r0 = (hi ? (int) blockIdx.x - b0_count : (int) blockIdx.x) * R;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     if (t == 0) {
         const uintptr_t base = reinterpret_cast<uintptr_t>(w + (size_t) r0 * N_IN);
         const uintptr_t end = reinterpret_cast<uintptr_t>(w + (size_t) min(r0 + R, n_out) * N_IN);
@@ -488,6 +489,7 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
         if (hi_end > lo)
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi_end - lo)) : "memory");
     }
+#endif
     pdl_wait();
     const int k0 = blockIdx.y * NT;
     float* const __restrict__ y = (hi ? y1 : y0) + (size_t) k0 * ldy;

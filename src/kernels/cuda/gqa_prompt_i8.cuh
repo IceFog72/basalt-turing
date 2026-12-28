@@ -43,7 +43,11 @@ namespace {
 //
 // A split launch (gridDim.z > 1) gives each block a contiguous run of its key tiles; the block writes its rows
 // normalized by its own sum with their (max, sum) and prompt_i8_merge_kernel combines the splits.
+#if defined(BASALT_TURING)
+constexpr int I8BC = 32;                                   // sm_75: i8_smem<4>() = 50176 B <= 64 KiB
+#else
 constexpr int I8BC = 64;                                   // cells per key tile
+#endif
 constexpr int I8_TILE = I8BC * HD;                         // bytes of one tile's K (or V) codes
 constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
 
@@ -316,7 +320,11 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
             else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        basalt::turing::cp_async_commit();
+#else
         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
 
     const int a_mat = lane >> 3, a_rin = lane & 7;
@@ -340,7 +348,11 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
     if (kb_begin < kb_end) issue_tile(kb_begin);
 #pragma unroll 1
     for (int kb = kb_begin; kb < kb_end; ++kb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        basalt::turing::cp_async_wait_all();
+#else
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();   // tile kb is in, and every warp is done with the other stage
         if (kb + 1 < kb_end) issue_tile(kb + 1);
         const int k0 = kb * I8BC;
@@ -456,9 +468,10 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             const float step0 = __hgt(inv0, __float2half(0.0f)) ? 1.0f / __half2float(inv0) : 0.0f;
             const float step1 = __hgt(inv1, __float2half(0.0f)) ? 1.0f / __half2float(inv1) : 0.0f;
             const __half2 i02 = __half2half2(inv0), i12 = __half2half2(inv1);
-            unsigned a8[2][4];   // fp16 1024 + n holds n in its low byte
+            constexpr int PV_ST = KS / 2;
+            unsigned a8[PV_ST][4];   // fp16 1024 + n holds n in its low byte
 #pragma unroll
-            for (int st = 0; st < 2; ++st) {
+            for (int st = 0; st < PV_ST; ++st) {
                 unsigned qv[2][4];
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -480,7 +493,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 const int db = grp * 4 + b;
                 int ev[4] = {0, 0, 0, 0}, od[4] = {0, 0, 0, 0};
 #pragma unroll
-                for (int st = 0; st < 2; ++st) {
+                for (int st = 0; st < PV_ST; ++st) {
                     // matrices: cells 32 st + 0..7, 8..15, 16..23, 24..31 of d block db; lane (g, t) gets cells
                     // {2t, 2t+1} at dims {2g, 2g+1}
                     const int key = st * 32 + (a_mat << 3) + a_rin;
@@ -654,6 +667,10 @@ struct I8Plan {
 };
 std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
 I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
+#if defined(BASALT_TURING)
+    (void) n_head; (void) T; (void) cells; (void) split_floats;
+    return {4, 1};   // sm_75: W=8 exceeds 64 KiB dynamic smem even at I8BC=32
+#else
     constexpr int kMaxSplits = 8;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
     if (dev < 0) cudaGetDevice(&dev);
@@ -674,6 +691,7 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
         }
     }
     return best;
+#endif
 }
 
 // A thread per 16-value NVFP4 group, four threads per int8 group of 64: the decoded values (code x scale, exact in fp32)

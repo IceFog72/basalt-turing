@@ -6,6 +6,7 @@
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
+#include "turing/turing_hmma.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -71,34 +72,71 @@ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, 
 }
 __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned a2,
                                        unsigned a3, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    int d[4] = {0, 0, 0, 0};
+    const int a[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int b[2] = {(int) b0, (int) b1};
+    basalt::turing::mma_16832_s32_s8(d, a, b);
+    c0 = d[0]; c1 = d[1]; c2 = d[2]; c3 = d[3];
+#else
     int z = 0;
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+#endif
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) n;
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) phase;
+#else
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) bytes;
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_16(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
+#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r, unsigned long long* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) dst; (void) m; (void) k; (void) r; (void) b;
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
@@ -161,7 +199,9 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             mb_init(full_sc + s, 32);
             mb_init(empty + s, WT * WR);
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
 
@@ -265,7 +305,9 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
         __syncwarp();
         if (lane == 0) mb_arrive(empty + st);
     };
@@ -312,10 +354,17 @@ __device__ __forceinline__ int sw64(int row, int byte) { return row * PBK + (byt
 
 // an mma of one block whose int32 sums start from kMmaBias: __int_as_float(c) - 1.5 * 2^23 is the sum, exactly
 __device__ __forceinline__ void mma_s8_m(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const int ai[4] = {(int) a[0], (int) a[1], (int) a[2], (int) a[3]};
+    const int bi[2] = {(int) b0, (int) b1};
+    const int ci[4] = {kMmaBias, kMmaBias, kMmaBias, kMmaBias};
+    basalt::turing::mma_16832_s32_s8(c, ai, bi, ci);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kMmaBias));
+#endif
 }
 __device__ __forceinline__ float block_sum(int c) { return __int_as_float(c) - __int_as_float(kMmaBias); }
 
@@ -335,7 +384,9 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             mb_init(full + s, 1 + 32);   // the producer's expect_tx, then every producer lane once its scales are in
             mb_init(empty + s, PWT * PWR);
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
 
@@ -477,7 +528,9 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
                 }
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
         }
@@ -745,6 +798,25 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
     ck("from_q8_0");
 }
 
+#if defined(BASALT_TURING)
+namespace {
+struct TuringQ8Epi {
+    float* dst;
+    int64_t ld;
+    int epi;
+    __device__ __forceinline__ void operator()(int tok, int row, float v) const {
+        if (epi == (int) Epilogue::Store) {
+            dst[(int64_t) tok * ld + row] = v;
+        } else if (epi == (int) Epilogue::Add) {
+            dst[(int64_t) tok * ld + row] = __fadd_rn(dst[(int64_t) tok * ld + row], v);
+        } else {
+            reinterpret_cast<__nv_bfloat16*>(dst)[(int64_t) tok * ld + row] = __float2bfloat16_rn(v);
+        }
+    }
+};
+}  // namespace
+#endif
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
@@ -752,6 +824,28 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+#if defined(BASALT_TURING)
+    const auto* a_codes = static_cast<const int8_t*>(act);
+    const float* a_sc = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+    const int a_sc_ld = (int) act_scale_ld(rows);
+    const cudaStream_t st = (cudaStream_t) stream;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
+            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & (epi == Epilogue::StoreBF16 ? 3 : 7)) != 0 ||
+            s.ld_dst % 2 != 0 || s.ld_dst < s.rows) {
+            basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
+                               (long long) w_cols, (long long) s.ld_dst);
+            std::exit(1);
+        }
+        const dim3 grid((unsigned) ((rows + 63) / 64), (unsigned) ((s.rows + 63) / 64));
+        basalt::turing::hmma::q8_gemm_kernel<<<grid, 128, 0, st>>>(
+            a_codes, a_sc, a_sc_ld, s.w, reinterpret_cast<const __half*>(s.w_scales_t), (int) scale_plane_ld(s.rows),
+            (int) rows, (int) s.rows, (int) w_cols, TuringQ8Epi{s.dst, s.ld_dst, (int) epi});
+    }
+    ck("gemm");
+    return;
+#else
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -810,6 +904,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);
     }
     ck("gemm");
+#endif
 }
 
 void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,

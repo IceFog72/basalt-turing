@@ -30,6 +30,9 @@
 #include "moe_fp4_gemm.cuh"
 #include "moe_fp4_batch.cuh"
 #include "moe_fp4_tma.cuh"
+#if defined(BASALT_TURING)
+#include "moe_fp4_turing.cuh"
+#endif
 
 namespace basalt::prefill::fp4 {
 
@@ -157,6 +160,56 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
 }
 
 void run(const Product& p, void* stream) {
+#if defined(BASALT_TURING)
+    if (p.base || p.blobs) {
+        if (p.n <= 0 || p.blocks <= 0) return;
+        if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
+            basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
+            std::exit(1);
+        }
+        if (p.w_cols % 64) {
+            basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks)", (long long) p.w_cols);
+            std::exit(1);
+        }
+        TuringMoeArgs a{};
+        a.w_off = p.w_off; a.w_cols = (int) p.w_cols; a.half = (int) (p.w_rows / 2); a.total_rows_out = (int) p.w_rows;
+        a.a4 = (const uint8_t*) p.a4; a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off;
+        a.ids = p.ids; a.dst = p.dst; a.dst_f16 = p.dst_f16; a.ld_dst = p.ld_dst; a.tail_off = p.tail_off;
+        a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) ((p.two ? 2 : 1) * p.w_cols / 2) : nullptr;
+        a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
+        a.cg = p.gate_softcap; a.cu = p.up_softcap; a.swiglu_limit = p.swiglu_limit; a.gelu = p.gelu;
+        const int64_t out_rows = p.swiglu ? p.w_rows / 2 : p.w_rows;
+        const dim3 grid((unsigned) ((out_rows + 63) / 64), (unsigned) (p.blocks * kBlockTiles), 1);
+        const cudaStream_t s = (cudaStream_t) stream;
+        if (p.two) {
+            if (p.swiglu) turing_moe_nvfp4_kernel<true, true, true, true><<<grid, 128, 0, s>>>(a);
+            else turing_moe_nvfp4_kernel<false, false, true, true><<<grid, 128, 0, s>>>(a);
+        } else {
+            if (p.swiglu) turing_moe_nvfp4_kernel<true, true, true, false><<<grid, 128, 0, s>>>(a);
+            else turing_moe_nvfp4_kernel<false, false, true, false><<<grid, 128, 0, s>>>(a);
+        }
+        ck(cudaGetLastError(), "turing gemm flat");
+        return;
+    }
+    if (p.n <= 0 || p.max_rows <= 0) return;
+    if ((p.ids != nullptr) != p.swiglu || p.gelu || p.w_cols % kKTile) {
+        basalt::log::error("basalt", "prefill fp4: token rows go with the SwiGLU output only (whole k-tiles, no GELU)");
+        std::exit(1);
+    }
+    TuringMoeArgs a{};
+    for (int j = 0; j < p.n; ++j) a.blob[j] = p.blob[j];
+    a.w_off = p.w_off; a.w_cols = (int) p.w_cols; a.half = (int) (p.w_rows / 2); a.total_rows_out = (int) p.w_rows;
+    a.a4 = (const uint8_t*) p.a4; a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off;
+    a.ids = p.ids; a.dst = p.dst; a.ld_dst = p.ld_dst; a.tail_off = p.tail_off; a.n = p.n;
+    a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) (p.w_cols / 2) : nullptr;
+    const int64_t out_rows = p.swiglu ? p.w_rows / 2 : p.w_rows;
+    const dim3 grid((unsigned) ((out_rows + 63) / 64), (unsigned) ((p.max_rows + 63) / 64), (unsigned) p.n);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (p.swiglu) turing_moe_nvfp4_kernel<true, true, false, false><<<grid, 128, 0, s>>>(a);
+    else turing_moe_nvfp4_kernel<false, false, false, false><<<grid, 128, 0, s>>>(a);
+    ck(cudaGetLastError(), "turing gemm");
+    return;
+#else
     if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
@@ -206,6 +259,7 @@ void run(const Product& p, void* stream) {
                     (unsigned) p.n);
     if (p.swiglu) launch<true, true>(a, grid, (cudaStream_t) stream);
     else launch<false, false>(a, grid, (cudaStream_t) stream);
+#endif
 }
 
 int run_length(const Group& g, int i0, int64_t row_cap) {
@@ -277,6 +331,33 @@ void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, c
         ck(cudaGetLastError(), "quantize_bf16");
     };
 
+#if defined(BASALT_TURING)
+    if (phase != 2) {
+        TuringMoeArgs gu{};
+        for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+        gu.w_off = 0; gu.w_cols = kN; gu.half = kFF; gu.total_rows_out = 2 * kFF; gu.n = b.n;
+        gu.a4 = (const uint8_t*) b.a4x;
+        gu.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);
+        gu.gs = b.gsx; gu.bounds = b.bounds; gu.tile_off = b.tile_off; gu.ids = b.ids;
+        gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF; gu.tail_off = b.tail_off;
+        const dim3 grid((unsigned) ((kFF + 63) / 64), (unsigned) ((b.total_rows + 63) / 64), (unsigned) b.n);
+        turing_moe_nvfp4_kernel<true, true, false, false><<<grid, 128, 0, s>>>(gu);
+        ck(cudaGetLastError(), "turing batch gu");
+    }
+    quantize();
+    if (phase == 1) return;
+    {
+        TuringMoeArgs dn{};
+        for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
+        dn.w_off = b.down_off; dn.w_cols = kFF; dn.half = kN / 2; dn.total_rows_out = kN; dn.n = b.n;
+        dn.a4 = (const uint8_t*) b.a4h; dn.gs = b.gsh; dn.bounds = b.bounds; dn.tile_off = b.tile_off;
+        dn.dst = b.dm; dn.dst_f16 = b.dm16; dn.ld_dst = kN;
+        const dim3 grid((unsigned) ((kN + 63) / 64), (unsigned) ((b.total_rows + 63) / 64), (unsigned) b.n);
+        turing_moe_nvfp4_kernel<false, false, false, false><<<grid, 128, 0, s>>>(dn);
+        ck(cudaGetLastError(), "turing batch dn");
+    }
+    return;
+#else
     if (tma_fits(kN, kFF)) {
         tma::Args a{};
         for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
@@ -315,6 +396,7 @@ void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, c
     dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
     dn.dst = b.dm; dn.ld_dst = kN;
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
+#endif
 }
 
 // the grouped rows' amax (G, in the rank's own row order: the grouping's atomics order each rank's rows its own way)

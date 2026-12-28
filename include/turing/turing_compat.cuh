@@ -147,6 +147,22 @@ __device__ __forceinline__ void mma_16832_s32_s8(int (&d)[4], const int (&a)[4],
         : "r"(a[3]), "r"(b[1]));
 }
 
+// m16n8k32 u8 x s8 -> s32 as 4x native m8n8k16 (same fragment layout as s8 x s8)
+__device__ __forceinline__ void mma_16832_s32_u8s8(int (&d)[4], const int (&a)[4], const int (&b)[2]) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};"
+                 : "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[2]), "r"(b[1]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};"
+                 : "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[3]), "r"(b[1]));
+}
+
 // m16n8k16 f16 x f16 -> f32 as 2x native m16n8k8 (exact fragment match with Strata qsa_prompt_attn.cu:94-99)
 __device__ __forceinline__ void mma_16816_f32_f16(
     float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -155,6 +171,17 @@ __device__ __forceinline__ void mma_16816_f32_f16(
                  : "r"(a[0]), "r"(a[1]), "r"(b0));
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+}
+
+// m16n8k16 f16 x f16 -> f16 as 2x native m16n8k8
+__device__ __forceinline__ void mma_16816_f16_f16(
+    uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
                  : "r"(a[2]), "r"(a[3]), "r"(b1));
 }
 
@@ -202,6 +229,27 @@ __device__ __forceinline__ uint32_t cvt_rn_f16x2_e2m1x2(uint32_t b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// Exact software replacement for cvt.rn.satfinite.e2m1x2.f32 (low nibble = lo, high nibble = hi).
+__device__ __forceinline__ uint8_t cvt_rn_satfinite_e2m1_f32(float x) {
+    const uint32_t sign = (__float_as_uint(x) >> 28) & 8u;
+    const float a = fabsf(x);
+    if (!(a == a)) return 0u;  // NaN -> +0 (satfinite)
+    uint32_t c;
+    if (a <= 0.25f) c = 0u;
+    else if (a < 0.75f) c = 1u;
+    else if (a <= 1.25f) c = 2u;
+    else if (a < 1.75f) c = 3u;
+    else if (a <= 2.5f) c = 4u;
+    else if (a < 3.5f) c = 5u;
+    else if (a <= 5.0f) c = 6u;
+    else c = 7u;
+    return static_cast<uint8_t>(sign | c);
+}
+
+__device__ __forceinline__ unsigned short cvt_rn_satfinite_e2m1x2_f32(float hi, float lo) {
+    return static_cast<unsigned short>(cvt_rn_satfinite_e2m1_f32(lo) | (cvt_rn_satfinite_e2m1_f32(hi) << 4));
+}
+
 // OCP E4M3 (NaN 0x7f/0xff) -> f16 bits holding value / 256 (normals, subnormals, +-0, NaN).
 __device__ __forceinline__ uint16_t e4m3_f16bits(uint32_t b) {
     const uint32_t u = (b & 0xffu) << 8;
@@ -224,6 +272,33 @@ __device__ __forceinline__ uint32_t cvt_rna_tf32_f32(float x) {
     const uint32_t u = __float_as_uint(x);
     if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fffffffu;
     return (u + 0x1000u) & 0xffffe000u;
+}
+
+// Exact FP32 warp-shuffle replacement for mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32.
+__device__ __forceinline__ void mma_1688_tf32(
+    float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    const int g = threadIdx.x & 28;
+    const int t = threadIdx.x & 3;
+    const float fa0 = __uint_as_float(a0), fa1 = __uint_as_float(a1);
+    const float fa2 = __uint_as_float(a2), fa3 = __uint_as_float(a3);
+    const float fb0 = __uint_as_float(b0), fb1 = __uint_as_float(b1);
+    float s0 = c[0], s1 = c[1], s2 = c[2], s3 = c[3];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        const float A0 = __shfl_sync(0xffffffffu, fa0, g | kk);
+        const float A1 = __shfl_sync(0xffffffffu, fa1, g | kk);
+        const float A2 = __shfl_sync(0xffffffffu, fa2, g | kk);
+        const float A3 = __shfl_sync(0xffffffffu, fa3, g | kk);
+        const float B0e = __shfl_sync(0xffffffffu, fb0, ((t * 2) << 2) | kk);
+        const float B0o = __shfl_sync(0xffffffffu, fb0, ((t * 2 + 1) << 2) | kk);
+        const float B1e = __shfl_sync(0xffffffffu, fb1, ((t * 2) << 2) | kk);
+        const float B1o = __shfl_sync(0xffffffffu, fb1, ((t * 2 + 1) << 2) | kk);
+        s0 = fmaf(A0, B0e, s0); s1 = fmaf(A0, B0o, s1);
+        s2 = fmaf(A1, B0e, s2); s3 = fmaf(A1, B0o, s3);
+        s0 = fmaf(A2, B1e, s0); s1 = fmaf(A2, B1o, s1);
+        s2 = fmaf(A3, B1e, s2); s3 = fmaf(A3, B1o, s3);
+    }
+    c[0] = s0; c[1] = s1; c[2] = s2; c[3] = s3;
 }
 
 // Two signed int8 codes (low byte first) -> exact half2 using Strata mantissa trick:

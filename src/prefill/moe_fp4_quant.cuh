@@ -80,8 +80,12 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        c = basalt::turing::cvt_rn_satfinite_e2m1x2_f32(x[j + 8] * inv, x[j] * inv);
+#else
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -212,8 +216,12 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                c = basalt::turing::cvt_rn_satfinite_e2m1x2_f32(v[j + 8], v[j]);
+#else
                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }

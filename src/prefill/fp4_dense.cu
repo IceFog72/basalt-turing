@@ -15,6 +15,9 @@
 #include "fp4_dense_quant.hpp"
 
 #include "basalt/kernels/silu.cuh"
+#if defined(BASALT_TURING)
+#include "turing/turing_nvfp4.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -58,49 +61,93 @@ void ck(cudaError_t e, const char* what) {
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) n;
+    asm volatile("trap;");
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) phase;
+    asm volatile("trap;");
+#else
     asm volatile("{\n.reg .pred done;\nwait_loop_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
                  "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n"
                  :
                  : "r"(smem_addr(b)), "r"(phase), "r"(0x989680u)
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b;
+    asm volatile("trap;");
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) b; (void) bytes;
+    asm volatile("trap;");
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(b)), "r"(bytes) : "memory");
+#endif
 }
 // Each thread that read a stage with generic-proxy loads orders them before the async-proxy refill (the empty arrive
 // alone orders them only against generic writes).
-__device__ __forceinline__ void fence_reads_before_refill() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads_before_refill() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __threadfence_block();
+#else
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+}
 
 __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) dst; (void) map; (void) c0; (void) c1; (void) bar;
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
                  : "memory");
+#endif
 }
 
 // The tile at `src` out to the map at (c0, c1); stores_read waits until every store issued has read its tile (the block
 // may then end).
 __device__ __forceinline__ void tma_store_2d(const CUtensorMap* map, int c0, int c1, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) map; (void) c0; (void) c1; (void) src;
+    asm volatile("trap;");
+#else
     asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];"
                  :
                  : "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(src))
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void stores_read() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __threadfence_block();
+#else
     asm volatile("cp.async.bulk.commit_group;" ::: "memory");
     asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+#endif
 }
 
 // 16 bytes to shared memory, the first `n` of them from src and zeros after
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    basalt::turing::cp_async_16_z(dst, src, n);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)), "l"(src), "r"(n) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -111,12 +158,17 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    asm volatile("trap;");
+#else
     constexpr unsigned short kId = 0;
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#endif
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
@@ -288,8 +340,12 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            c = basalt::turing::cvt_rn_satfinite_e2m1x2_f32(v[2 * j + 1] * inv, v[2 * j] * inv);
+#else
             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                 : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+#endif
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -392,8 +448,263 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
     ck(cudaGetLastError(), "product");
 }
 
+#if defined(BASALT_TURING)
+// Turing (sm_75) NVFP4 dense launchers using native ldmatrix + 2x m16n8k8 HMMA (exact E2M1*UE4M3 in FP16).
+struct TuringActLoader {
+    const uint8_t* codes;
+    const uint8_t* scales;
+    int K;
+    __device__ __forceinline__ void operator()(int tok, int k0, __half* dst16) const {
+        const int g = k0 >> 4;
+        const int si = ((tok / kBT) * (K / 256) + (g >> 4)) * kScaleTileBytes + (tok & (kBT - 1)) * 16 + (g & 15);
+        basalt::turing::nvfp4::dequant16_seq(codes + (int64_t) tok * (K / 2) + (k0 >> 1), scales[si], dst16);
+    }
+};
+
+struct TuringWeightLoader {
+    const uint8_t* codes;
+    const uint8_t* scales;
+    int K;
+    __device__ __forceinline__ void operator()(int row, int k0, __half* dst16) const {
+        const int g = k0 >> 4;
+        const int si = ((row / 128) * (K / 64) + (g >> 2)) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4 + (g & 3);
+        basalt::turing::nvfp4::dequant16_seq(codes + (int64_t) row * (K / 2) + (k0 >> 1), scales[si], dst16);
+    }
+};
+
+__global__ __launch_bounds__(128) void turing_swiglu_quant_static_kernel(
+    const uint8_t* a_codes, const uint8_t* a_scales,
+    const uint8_t* w0_codes, const uint8_t* w0_scales,
+    const uint8_t* w1_codes, const uint8_t* w1_scales,
+    const float* gs, const float* ws0, const float* ws1,
+    int ntok, int nrows, int K,
+    uint8_t* q_codes, uint8_t* q_scales, float* q_gs, const float* q_g) {
+    constexpr int BT = 64, BR = 64, BK = 32, DS = 40;
+    __shared__ __align__(16) __half sA[BT][DS];
+    __shared__ __align__(16) __half sW0[BR][DS];
+    __shared__ __align__(16) __half sW1[BR][DS];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int g = lane >> 2, t = lane & 3;
+    const int tok0 = blockIdx.x * BT;
+    const int row0 = blockIdx.y * BR;
+
+    const int a_lrow = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_lcol = (lane >> 4) * 8;
+    const int b_lrow = wn * 32 + (lane & 7);
+    const int b_lcol = ((lane >> 3) & 1) * 8;
+
+    float acc0[2][4][4] = {};
+    float acc1[2][4][4] = {};
+
+    const int r = tid >> 1;
+    const int k_sub = (tid & 1) * 16;
+    const TuringActLoader load_a{a_codes, a_scales, K};
+    const TuringWeightLoader load_w0{w0_codes, w0_scales, K};
+    const TuringWeightLoader load_w1{w1_codes, w1_scales, K};
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        if (tok0 + r < ntok) load_a(tok0 + r, k0 + k_sub, &sA[r][k_sub]);
+        else {
+            *reinterpret_cast<uint4*>(&sA[r][k_sub]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sA[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+        }
+        if (row0 + r < nrows) {
+            load_w0(row0 + r, k0 + k_sub, &sW0[r][k_sub]);
+            load_w1(row0 + r, k0 + k_sub, &sW1[r][k_sub]);
+        } else {
+            *reinterpret_cast<uint4*>(&sW0[r][k_sub]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sW0[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sW1[r][k_sub]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sW1[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                basalt::turing::hmma::ldsm_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], &sA[a_lrow + mt * 16][kk + a_lcol]);
+#pragma unroll
+            for (int mr = 0; mr < 4; ++mr) {
+                uint32_t b0, b1;
+                basalt::turing::hmma::ldsm_x2(b0, b1, &sW0[b_lrow + mr * 8][kk + b_lcol]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc0[mt][mr], af[mt], b0, b1);
+                basalt::turing::hmma::ldsm_x2(b0, b1, &sW1[b_lrow + mr * 8][kk + b_lcol]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc1[mt][mr], af[mt], b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float s0 = *ws0, s1 = *ws1;
+    const float qg = *q_g;
+    const float raw_inv_g = qg > 0.0f ? 1.0f / qg : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
+    const int ntok_pad = (ntok + kBT - 1) / kBT * kBT;
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tok = tok0 + wm * 32 + mt * 16 + g + h * 8;
+            const bool live = tok < ntok;
+            const float gv = live ? gs[tok] : 0.0f;
+            const float ag = __fmul_rn(gv, s0), au = __fmul_rn(gv, s1);
+            float v[4][2];
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float gg = __fmul_rn(acc0[mt][f][2 * h + e], ag);
+                    const float uu = __fmul_rn(acc1[mt][f][2 * h + e], au);
+                    v[f][e] = live ? __fmul_rn(kernels::silu_quotient(gg), uu) : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int grp = 0; grp < 2; ++grp) {
+                float m = 0.0f;
+#pragma unroll
+                for (int f = 2 * grp; f < 2 * grp + 2; ++f)
+                    m = fmaxf(m, fmaxf(fabsf(v[f][0]), fabsf(v[f][1])));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+                const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+                const float sd_g = sd * qg;
+                const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+                const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+                uint32_t w[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int f = 2 * grp + k;
+                    const unsigned short c = basalt::turing::cvt_rn_satfinite_e2m1x2_f32(v[f][1] * inv, v[f][0] * inv);
+                    w[k] = (uint32_t) (c & 0xff) << (8 * t);
+                    w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
+                    w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);
+                }
+                const int b = (row0 + wn * 32) / 16 + grp;
+                if (t == grp) {
+                    if (live)
+                        *reinterpret_cast<uint2*>(q_codes + (int64_t) tok * (nrows / 2) + 8 * b) = make_uint2(w[0], w[1]);
+                    if (tok < ntok_pad) {
+                        const int64_t tile = (int64_t) (tok / kBT) * (nrows / 256) + b / 16;
+                        q_scales[tile * kScaleTileBytes + (tok % kBT) * 16 + (b & 15)] = (uint8_t) sb;
+                    }
+                }
+            }
+            if (live && row0 == 0 && wn == 0 && t == 0) q_gs[tok] = qg;
+        }
+    }
+}
+#endif  // BASALT_TURING
+
+struct TuringSwigluF32Epi {
+    const float* gs;
+    const float* ws0;
+    const float* ws1;
+    float* dst;
+    int64_t ld;
+    __device__ __forceinline__ void operator()(int t, int r, float g0, float u0) const {
+        const float gv = gs[t];
+        const float gg = __fmul_rn(g0, __fmul_rn(gv, *ws0));
+        const float uu = __fmul_rn(u0, __fmul_rn(gv, *ws1));
+        dst[(int64_t) t * ld + r] = __fmul_rn(kernels::silu_quotient(gg), uu);
+    }
+};
+
+struct TuringSwigluBf16Epi {
+    const float* gs;
+    const float* ws0;
+    const float* ws1;
+    __nv_bfloat16* hdst;
+    float* amax;
+    int64_t ld;
+    __device__ __forceinline__ void operator()(int t, int r, float g0, float u0) const {
+        const float gv = gs[t];
+        const float gg = __fmul_rn(g0, __fmul_rn(gv, *ws0));
+        const float uu = __fmul_rn(u0, __fmul_rn(gv, *ws1));
+        const __nv_bfloat16 hv = __float2bfloat16_rn(__fmul_rn(kernels::silu_quotient(gg), uu));
+        hdst[(int64_t) t * ld + r] = hv;
+        if (amax) {
+            const float m = fabsf(__bfloat162float(hv));
+            if (m > 0.0f) atomicMax(reinterpret_cast<int*>(amax + t), __float_as_int(m));
+        }
+    }
+};
+
+template <bool ADD>
+struct TuringBf16Epi {
+    const float* gs;
+    const float* ws0;
+    __nv_bfloat16* dst;
+    int64_t ld;
+    __device__ __forceinline__ void operator()(int t, int r, float g0, float) const {
+        const float v = __fmul_rn(g0, __fmul_rn(gs[t], *ws0));
+        __nv_bfloat16* o = dst + (int64_t) t * ld + r;
+        if constexpr (ADD) *o = __float2bfloat16_rn(__fadd_rn(__bfloat162float(*o), v));
+        else *o = __float2bfloat16_rn(v);
+    }
+};
+
+template <bool ADD>
+struct TuringF32Epi {
+    const float* gs;
+    const float* ws0;
+    float* dst;
+    int64_t ld;
+    __device__ __forceinline__ void operator()(int t, int r, float g0, float) const {
+        const float v = __fmul_rn(g0, __fmul_rn(gs[t], *ws0));
+        float* o = dst + (int64_t) t * ld + r;
+        if constexpr (ADD) *o = __fadd_rn(*o, v);
+        else *o = v;
+    }
+};
+
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s) {
+#if defined(BASALT_TURING)
+    const uint8_t* a_codes = reinterpret_cast<const uint8_t*>(act);
+    const uint8_t* a_scales = a_codes + (size_t) tokens * (size_t) (K / 2);
+    const uint8_t* w0_codes = reinterpret_cast<const uint8_t*>(w0);
+    const uint8_t* w0_scales = w0_codes + (size_t) rows * (size_t) (K / 2);
+    const uint8_t* w1_codes = reinterpret_cast<const uint8_t*>(w1);
+    const uint8_t* w1_scales = w1 ? w1_codes + (size_t) rows * (size_t) (K / 2) : nullptr;
+    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) ((rows + 63) / 64));
+    const TuringActLoader la{a_codes, a_scales, (int) K};
+    const TuringWeightLoader lw0{w0_codes, w0_scales, (int) K};
+    const TuringWeightLoader lw1{w1_codes, w1_scales, (int) K};
+    if constexpr (SWIGLU && F32) {
+        if (p.q_codes) {
+            turing_swiglu_quant_static_kernel<<<grid, 128, 0, s>>>(
+                a_codes, a_scales, w0_codes, w0_scales, w1_codes, w1_scales,
+                p.gs, p.ws[0], p.ws[1], (int) tokens, (int) rows, (int) K,
+                p.q_codes, p.q_scales, p.q_gs, p.q_g);
+        } else {
+            basalt::turing::nvfp4::nvfp4_gemm_64x64_kernel<true><<<grid, 128, 0, s>>>(
+                (int) tokens, (int) rows, (int) K, la, lw0, lw1,
+                TuringSwigluF32Epi{p.gs, p.ws[0], p.ws[1], p.dst, p.ld});
+        }
+    } else if constexpr (SWIGLU) {
+        basalt::turing::nvfp4::nvfp4_gemm_64x64_kernel<true><<<grid, 128, 0, s>>>(
+            (int) tokens, (int) rows, (int) K, la, lw0, lw1,
+            TuringSwigluBf16Epi{p.gs, p.ws[0], p.ws[1], p.hdst, p.amax, p.ld});
+    } else if constexpr (BF) {
+        basalt::turing::nvfp4::nvfp4_gemm_64x64_kernel<false><<<grid, 128, 0, s>>>(
+            (int) tokens, (int) rows, (int) K, la, lw0, lw0,
+            TuringBf16Epi<ADD>{p.gs, p.ws[0], reinterpret_cast<__nv_bfloat16*>(p.dst), p.ld});
+    } else {
+        basalt::turing::nvfp4::nvfp4_gemm_64x64_kernel<false><<<grid, 128, 0, s>>>(
+            (int) tokens, (int) rows, (int) K, la, lw0, lw0,
+            TuringF32Epi<ADD>{p.gs, p.ws[0], p.dst, p.ld});
+    }
+    ck(cudaGetLastError(), "turing fp4 dense");
+    return;
+#else
     // A short prompt needlessly moves at least half a tile of padding. Only shrink a single
     // block's token dimension, so the scale layout, row offsets and K reduction stay fixed.
 #if BASALT_CUDA_CC == 121
@@ -401,6 +712,7 @@ void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, c
         return launch_tile<kBT / 2, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
 #endif
     launch_tile<kBT, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
+#endif
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).

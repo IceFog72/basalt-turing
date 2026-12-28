@@ -6,6 +6,7 @@
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "turing/turing_compat.cuh"
 #include "basalt/log.hpp"
 #include "philox.cuh"
 

@@ -7,6 +7,10 @@
 // is FP32 (dst), stored from the accumulators as the plain product's is.
 template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    (void) p;
+    asm volatile("trap;");
+#else
     constexpr int kWarpTokens = BT / 4, kMmaTokens = kWarpTokens / 16;
     constexpr int kSlabBytes = BT * kSlabRows * 2;
     constexpr int branches = SWIGLU ? 2 : 1;
@@ -345,8 +349,12 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                         for (int k = 0; k < 2; ++k) {
                             const int f = 2 * grp + k;
                             unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                            c = basalt::turing::cvt_rn_satfinite_e2m1x2_f32(v[f][1] * inv, v[f][0] * inv);
+#else
                             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                                 : "=h"(c) : "f"(v[f][0] * inv), "f"(v[f][1] * inv));   // the first source is the high nibble
+#endif
                             w[k] = (uint32_t) (c & 0xff) << (8 * (lane & 3));
                             w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
                             w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);
@@ -374,4 +382,5 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#endif
 }
