@@ -407,6 +407,13 @@ target_include_directories(cuda_launch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(cuda_launch_test PRIVATE kernels_tile ${_gpu_runtime_target})
 basalt_gpu_test(NAME cuda_launch_test COMMAND cuda_launch_test)
 set_tests_properties(cuda_launch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+if(BASALT_TURING)
+  add_executable(turing_compat_test tests/turing/compat_test.cu)
+  target_include_directories(turing_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(turing_compat_test PRIVATE ${_gpu_runtime_target})
+  basalt_gpu_test(NAME turing_compat_test COMMAND turing_compat_test)
+  set_tests_properties(turing_compat_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
 # native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
 # position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)

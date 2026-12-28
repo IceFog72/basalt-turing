@@ -1,17 +1,22 @@
 // include/basalt/kernels/ptx_async.cuh - shared PTX async copy, mbarrier, and CTA bulk copy helpers.
 //
-// Device-only inline wrappers for cp.async (sm_80+) and mbarrier / cp.async.bulk.shared::cta (sm_90+). Bulk transfers
-// always target shared::cta so kernels remain valid on non-cluster launches.
+// Device-only inline wrappers for cp.async (sm_80+, synchronous copies on sm_75) and mbarrier /
+// cp.async.bulk.shared::cta (sm_90+). Bulk transfers always target shared::cta so kernels remain valid on
+// non-cluster launches.
 #pragma once
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
+
 namespace basalt::kernels::ptx {
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 #else
     (void) p;
@@ -22,6 +27,8 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
 __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::turing::cp_async_4(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -31,6 +38,8 @@ __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_ca_8(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::turing::cp_async_8(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -40,6 +49,8 @@ __device__ __forceinline__ void cp_async_ca_8(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_ca_16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::turing::cp_async_16(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -49,6 +60,8 @@ __device__ __forceinline__ void cp_async_ca_16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_cg_16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::turing::cp_async_16(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -58,6 +71,8 @@ __device__ __forceinline__ void cp_async_cg_16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::turing::cp_async_commit();
 #endif
 }
 
@@ -65,6 +80,8 @@ template <int N>
 __device__ __forceinline__ void cp_async_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::turing::cp_async_wait_group<N>();
 #endif
 }
 
