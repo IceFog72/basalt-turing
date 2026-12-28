@@ -339,7 +339,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
     float sA[NC], sB[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
+    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
 #pragma unroll
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
