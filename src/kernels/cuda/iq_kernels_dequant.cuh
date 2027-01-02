@@ -352,7 +352,7 @@ __device__ void dq_mxfp8(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint16_t pair = (uint16_t) q[2 * j] | ((uint16_t) q[2 * j + 1] << 8);
-        const float2 f = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) pair, __NV_E4M3));
+        const float2 f = iq_e4m3x2_f2(pair);
         y[2 * j + 0] = cvt<dst_t>(f.x * d);
         y[2 * j + 1] = cvt<dst_t>(f.y * d);
     }

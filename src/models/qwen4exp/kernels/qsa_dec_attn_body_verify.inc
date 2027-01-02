@@ -454,6 +454,16 @@ __device__ __forceinline__ void cp_async16_ca_zfill(void* dst, const void* src, 
     *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
+template <int N>
+__device__ __forceinline__ void nv4_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    cp_async_wait<N>();
+#else
+    // On Turing, cp_async16_ca_zfill is a synchronous store to warp-private sm.s.kr[warp]/vr[warp],
+    // already followed by __syncwarp(), so __threadfence_block() is unnecessary.
+    (void) N;
+#endif
+}
 __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
     const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
     return *reinterpret_cast<const unsigned*>(&r);
@@ -533,7 +543,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         for (int tile = 0; tile < ntiles; ++tile) {
             const bool more = tile + 1 < ntiles;
             const int next_rows = more ? load_rows(e0 + (tile + 1) * VT + warp * 16) : -1;
-            cp_async_wait<1>();
+            nv4_cp_wait<1>();
             __syncwarp();
             float sq[4][4] = {};
             const unsigned char* kbase = sm.s.kr[warp];
@@ -608,7 +618,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                 }
             }
 
-            cp_async_wait<1>();
+            nv4_cp_wait<1>();
             __syncwarp();
             const unsigned char* vbase = sm.s.vr[warp];
             const int key = 2 * lid, v_off = 2 + 2 * gid;
@@ -652,7 +662,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
             cp_async_commit();
             cur_rows = next_rows;
         }
-        cp_async_wait<0>();
+        nv4_cp_wait<0>();
 
 #pragma unroll
         for (int o = 4; o <= 16; o <<= 1) {

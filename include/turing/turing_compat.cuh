@@ -218,14 +218,15 @@ __device__ __forceinline__ uint32_t cvt_rn_bf16x2_f32(uint32_t hi, uint32_t lo) 
     return cvt_rn_bf16x2_f32(__uint_as_float(hi), __uint_as_float(lo));
 }
 
-// E2M1x2 (low nibble -> low half) -> f16x2 using exact Marlin bit-trick:
+// E2M1x2 (low nibble -> low half) -> f16x2 using exact Marlin bit-trick (parallel 2-half SWAR):
 // E2M1 sign/exp/mant bits placed in f16 yield value / 2^14 (including subnormal 0.5); multiply by 16384.0f.
 __device__ __forceinline__ uint32_t e2m1_f16bits(uint32_t n) {
     return ((n & 7u) << 9) | ((n & 8u) << 12);
 }
 
 __device__ __forceinline__ uint32_t cvt_rn_f16x2_e2m1x2(uint32_t b) {
-    const uint32_t bits = e2m1_f16bits(b & 0xfu) | (e2m1_f16bits((b >> 4) & 0xfu) << 16);
+    const uint32_t nibs = (b & 0x0fu) | ((b & 0xf0u) << 12);
+    const uint32_t bits = ((nibs & 0x00070007u) << 9) | ((nibs & 0x00080008u) << 12);
     const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&bits), __float2half2_rn(16384.0f));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
@@ -259,11 +260,18 @@ __device__ __forceinline__ uint16_t e4m3_f16bits(uint32_t b) {
     return static_cast<uint16_t>((u & 0x8000u) | m | nan);
 }
 
-// E4M3x2 (low byte -> low half) -> f16x2 using exact bit-trick (multiply packed halves by 256.0f).
+// Single OCP E4M3 byte -> exact __half (normals, subnormals, +-0, NaN).
+__device__ __forceinline__ __half cvt_rn_f16_e4m3(uint32_t b) {
+    const uint16_t bits = e4m3_f16bits(b);
+    return __hmul(*reinterpret_cast<const __half*>(&bits), __float2half_rn(256.0f));
+}
+
+// E4M3x2 (low byte -> low half) -> f16x2 using 5-instruction branchless 2-half SWAR bit-trick (exact for all 256 codes).
 __device__ __forceinline__ uint32_t cvt_rn_f16x2_e4m3x2(uint32_t b) {
-    const uint32_t lo = e4m3_f16bits(b & 0xffu);
-    const uint32_t hi = e4m3_f16bits((b >> 8) & 0xffu);
-    const uint32_t bits = lo | (hi << 16);
+    const uint32_t u = __byte_perm(b, 0u, 0x1404u);
+    const uint32_t m = (u >> 1) & 0x3f803f80u;
+    const uint32_t nan = (m + 0x00800080u) & 0x40004000u;
+    const uint32_t bits = (u & 0x80008000u) | m | nan;
     const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&bits), __float2half2_rn(256.0f));
     return *reinterpret_cast<const uint32_t*>(&h);
 }

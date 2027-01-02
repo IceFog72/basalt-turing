@@ -10,6 +10,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -656,6 +659,15 @@ __device__ __forceinline__ float ue8m0_scale_dev(uint8_t u) {
     return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t) u << 23);
 }
 
+__device__ __forceinline__ float2 iq_e4m3x2_f2(uint32_t pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const uint32_t h = ::basalt::turing::cvt_rn_f16x2_e4m3x2(pair);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+#else
+    return __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) pair, __NV_E4M3));
+#endif
+}
+
 // MXFP8: 16 quarters of 8 E4M3 codes per 128-value block (iqs in 0..15: sub-block iqs>>2, quarter iqs&3).
 __device__ __forceinline__ float vec_dot_mxfp8_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
@@ -668,8 +680,8 @@ __device__ __forceinline__ float vec_dot_mxfp8_q8_1(const void* __restrict__ vbq
     for (int i = 0; i < 2; ++i) {
         const uint32_t q4 = *(const uint32_t*) (q + 4 * i);
         const int a4 = get_int_b4(y->qs, 2 * qtr + i);
-        const float2 f0 = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q4 & 0xFFFFu), __NV_E4M3));
-        const float2 f1 = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q4 >> 16), __NV_E4M3));
+        const float2 f0 = iq_e4m3x2_f2(q4 & 0xFFFFu);
+        const float2 f1 = iq_e4m3x2_f2(q4 >> 16);
         sumf = fmaf(f0.x, (float) (int8_t) (a4), sumf);
         sumf = fmaf(f0.y, (float) (int8_t) (a4 >> 8), sumf);
         sumf = fmaf(f1.x, (float) (int8_t) (a4 >> 16), sumf);

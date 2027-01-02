@@ -16,7 +16,11 @@ __device__ __forceinline__ uint32_t kv4_e4m3_code(float v) {
 }
 
 __device__ __forceinline__ float kv4_e4m3_value(uint32_t q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return __half2float(basalt::turing::cvt_rn_f16_e4m3(q));
+#else
     return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3)));
+#endif
 }
 
 // the nearest E2M1 code (magnitudes 0 .5 1 1.5 2 3 4 6 as 0..7, bit 3 the sign), ties to even

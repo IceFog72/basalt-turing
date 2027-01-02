@@ -70,7 +70,9 @@ jobs:
           i8p_head_parity mmvq_mx_parity mx_vhead_parity mx8_dense_test
           qwen4_mx8_prefill_parity dense_tc_parity window_gemm_parity
           q80_vhead_parity q8_gemm_test fp8_gemm_test
-          hc8_parity gdn_seg_split_parity fp4_dense_tma_test prefill_fp4_test
+          hc8_parity hc_fp8_mix_parity gdn_seg_split_parity
+          fp4_dense_tma_test prefill_fp4_test
+          qsa_dec_attn_parity qsa_verify_attn_parity kv_nvfp4_parity
           cls_encoder_parity hy4_encoder_parity pool_encoder_parity
 
       - name: Run CPU tests

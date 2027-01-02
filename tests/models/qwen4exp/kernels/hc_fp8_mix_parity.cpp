@@ -39,7 +39,8 @@ struct Out {
 };
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {
@@ -384,6 +385,26 @@ int main() {
         }
         std::printf("hc_fp8_mix_parity: mid T=2..80 + tap_bf16: %d mismatches (must be 0)\n", tbad);
         bad += tbad;
+        if (bench) {
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            for (int W : {1, 3, 8, 32, 80, 256}) {
+                K::HcFusedArgs a = wargs(W, 0, 1, true);
+                for (int i = 0; i < 5; ++i) K::hc_fp8_mix_read(a, nullptr);
+                cudaDeviceSynchronize();
+                const int reps = W <= 8 ? 100 : 30;
+                cudaEventRecord(ev0);
+                for (int i = 0; i < reps; ++i) K::hc_fp8_mix_read(a, nullptr);
+                cudaEventRecord(ev1);
+                cudaEventSynchronize(ev1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev0, ev1);
+                std::printf("  bench hc_fp8_mix_read T=%3d: %7.1f us/call\n", W, ms * 1000.0f / reps);
+            }
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+        }
         cudaFree(wTap);
         for (float* p : {wR, wB, wP, wC, wS, wI, wRo, wMix, wIo}) cudaFree(p);
     }

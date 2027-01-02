@@ -26,6 +26,7 @@
 #include "hc_fp8_mix_internal.hpp"
 #if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
 #include "turing/turing_compat.cuh"
+#include "turing/turing_hmma.cuh"
 #endif
 
 #include <cstdio>
@@ -204,45 +205,92 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 }
 
 #if defined(BASALT_TURING)
-// Turing (sm_75, no TMA / FP8 MMA): compute down_small's raw K-segment partials directly with exact E4M3 -> f16 -> f32
-// decoding (cvt_rn_f16x2_e4m3x2 is exact for every finite E4M3 value including subnormals) and FP32 accumulation.
+// Turing (sm_75, no TMA / FP8 MMA): compute down_small's raw K-segment partials via native FP16 HMMA
+// (16 tokens x 64 rows x 64 K per step, 11.5 KiB smem, ldmatrix.x4 + mma_16816_f32_f16).
+// Every E4M3 code converts exactly to FP16, and every token runs the exact same K-order (k=0..511) regardless of m,
+// preserving bitwise token-count independence across T=1..256.
 template <class Sg>
-__global__ __launch_bounds__(256) void turing_down_partials(const std::uint8_t* __restrict__ codes,
-                                                             const std::uint8_t* __restrict__ wcodes, float* partials,
-                                                             int m) {
-    constexpr int SK = Sg::kSegmentK;   // 512
-    static_assert(SK == 32 * 16, "a lane takes 16 bytes of the segment");
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    const int part = blockIdx.x % Sg::kSegmentPartitions, row = blockIdx.x / Sg::kSegmentPartitions * 8 + w;
-    const uint4 wq = __ldg(reinterpret_cast<const uint4*>(wcodes + (std::size_t) row * Sg::kTotal + part * SK + lane * 16));
-    const unsigned ww[4] = {wq.x, wq.y, wq.z, wq.w};
-    float wv[16];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t h0 = ::basalt::turing::cvt_rn_f16x2_e4m3x2(ww[i] & 0xffffu);
-        const uint32_t h1 = ::basalt::turing::cvt_rn_f16x2_e4m3x2((ww[i] >> 16) & 0xffffu);
-        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-        wv[4 * i + 0] = f0.x; wv[4 * i + 1] = f0.y; wv[4 * i + 2] = f1.x; wv[4 * i + 3] = f1.y;
-    }
-    for (int t = 0; t < m; ++t) {
-        const uint4 xq = __ldg(reinterpret_cast<const uint4*>(codes + (std::size_t) t * Sg::kTotal + part * SK + lane * 16));
-        const unsigned xw[4] = {xq.x, xq.y, xq.z, xq.w};
-        float a = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t h0 = ::basalt::turing::cvt_rn_f16x2_e4m3x2(xw[i] & 0xffffu);
-            const uint32_t h1 = ::basalt::turing::cvt_rn_f16x2_e4m3x2((xw[i] >> 16) & 0xffffu);
-            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-            a = fmaf(wv[4 * i + 0], f0.x, a);
-            a = fmaf(wv[4 * i + 1], f0.y, a);
-            a = fmaf(wv[4 * i + 2], f1.x, a);
-            a = fmaf(wv[4 * i + 3], f1.y, a);
+__global__ __launch_bounds__(128) void turing_down_partials(const std::uint8_t* __restrict__ codes,
+                                                            const std::uint8_t* __restrict__ wcodes, float* partials,
+                                                            int m) {
+    constexpr int BT = 16, BR = 64, BK = 64, DS = 72;
+    static_assert(Sg::kRank % BR == 0 && Sg::kSegmentK % BK == 0);
+    __shared__ __align__(16) __half sA[BT][DS];
+    __shared__ __align__(16) __half sW[BR][DS];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tl = lane & 3;
+    const int part = (int) blockIdx.x % Sg::kSegmentPartitions;
+    const int row0 = ((int) blockIdx.x / Sg::kSegmentPartitions) * BR;
+    const int tok0 = (int) blockIdx.y * BT;
+
+    const std::uint8_t* a_base = codes + (std::size_t) tok0 * Sg::kTotal + (std::size_t) part * Sg::kSegmentK;
+    const std::uint8_t* w_base = wcodes + (std::size_t) row0 * Sg::kTotal + (std::size_t) part * Sg::kSegmentK;
+
+    const int a_lrow = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_lcol = (lane >> 4) * 8;
+    const int b_lrow = warp * 16 + (lane & 7) + (lane >> 4) * 8;
+    const int b_lcol = ((lane >> 3) & 1) * 8;
+
+    const int ar = tid >> 3, ac = (tid & 7) << 3;   // 16 x 8 = 128 threads -> 8 bytes/thread
+    const bool a_live = tok0 + ar < m;
+
+    float acc[2][4] = {};
+
+    for (int k0 = 0; k0 < Sg::kSegmentK; k0 += BK) {
+        if (a_live) {
+            const uint2 v = __ldg(reinterpret_cast<const uint2*>(a_base + (std::size_t) ar * Sg::kTotal + k0 + ac));
+            *reinterpret_cast<uint4*>(&sA[ar][ac]) = make_uint4(
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.x & 0xffffu),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.x >> 16),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.y & 0xffffu),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.y >> 16));
+        } else {
+            *reinterpret_cast<uint4*>(&sA[ar][ac]) = make_uint4(0u, 0u, 0u, 0u);
         }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane == 0) partials[((std::size_t) t * Sg::kSegmentPartitions + part) * Sg::kRank + row] = a;
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128;
+            const int wr = idx >> 2, wc = (idx & 3) << 4;   // 64 x 4 = 256 -> 16 bytes/thread
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(w_base + (std::size_t) wr * Sg::kTotal + k0 + wc));
+            *reinterpret_cast<uint4*>(&sW[wr][wc]) = make_uint4(
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.x & 0xffffu),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.x >> 16),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.y & 0xffffu),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.y >> 16));
+            *reinterpret_cast<uint4*>(&sW[wr][wc + 8]) = make_uint4(
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.z & 0xffffu),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.z >> 16),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.w & 0xffffu),
+                ::basalt::turing::cvt_rn_f16x2_e4m3x2(v.w >> 16));
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[4], b0, b1, b2, b3;
+            ::basalt::turing::hmma::ldsm_x4(af[0], af[1], af[2], af[3], &sA[a_lrow][kk + a_lcol]);
+            ::basalt::turing::hmma::ldsm_x4(b0, b1, b2, b3, &sW[b_lrow][kk + b_lcol]);
+            ::basalt::turing::mma_16816_f32_f16(acc[0], af, b0, b1);
+            ::basalt::turing::mma_16816_f32_f16(acc[1], af, b2, b3);
+        }
+        __syncthreads();
+    }
+
+    const int t0 = tok0 + g, t1 = t0 + 8;
+#pragma unroll
+    for (int mr = 0; mr < 2; ++mr) {
+        const int r0 = row0 + warp * 16 + mr * 8 + 2 * tl;
+        if (t0 < m) {
+            float* dst0 = partials + ((std::size_t) t0 * Sg::kSegmentPartitions + part) * Sg::kRank + r0;
+            dst0[0] = acc[mr][0];
+            dst0[1] = acc[mr][1];
+        }
+        if (t1 < m) {
+            float* dst1 = partials + ((std::size_t) t1 * Sg::kSegmentPartitions + part) * Sg::kRank + r0;
+            dst1[0] = acc[mr][2];
+            dst1[1] = acc[mr][3];
+        }
     }
 }
 #endif
@@ -254,7 +302,8 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     const int m = r.in.columns;
 #if defined(BASALT_TURING)
     (void) dependent;
-    turing_down_partials<Sg><<<G::kRank / 8 * Sg::kSegmentPartitions, 256, 0, stream>>>(s.codes, r.down.codes, s.partials, m);
+    const dim3 grid((unsigned) (G::kRank / 64 * Sg::kSegmentPartitions), (unsigned) div_up(m, 16));
+    turing_down_partials<Sg><<<grid, 128, 0, stream>>>(s.codes, r.down.codes, s.partials, m);
 #else
     using D = SmallDownSchedule<Sg, T, Stages>;
     const auto launch_down = [&]<bool CompactX>() {
