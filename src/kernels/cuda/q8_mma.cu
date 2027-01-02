@@ -550,6 +550,13 @@ void launch_sliced(const Args& a) {
                reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
 }
 
+// k warps for 17 to 32 tokens. Turing allows 64 KiB of dynamic smem; 8 warps need 65 KiB at 24 tokens and 81 KiB at 32.
+#if defined(BASALT_TURING)
+constexpr int kMidWarps = 4;
+#else
+constexpr int kMidWarps = 8;
+#endif
+
 // ninfer's tables for few tokens (Sliced<capacity, k warps, min blocks, staged scales>)
 bool whole_tiles(const Args& a) {
     for (int i = 0; i < a.nseg; ++i)
@@ -563,7 +570,7 @@ bool split_small(const Args& a) {
     if (t <= 4) return launch_sliced<8, 8, 5, false>(a), true;
     if (t <= 8) return launch_sliced<8, 8, 5, true>(a), true;
     if (t <= 16) return launch_sliced<16, 8, 4, true>(a), true;
-    if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+    if (t <= 32) return launch_sliced<32, kMidWarps, 2, true>(a), true;
     return false;
 }
 // linear_split/q8/shapes/n12288_k2048.cu (gate and up)
@@ -573,8 +580,8 @@ bool swiglu_small(const Args& a) {
     if (t <= 4) return launch_sliced<8, 8, 5, false>(a), true;
     if (t <= 8) return launch_sliced<8, 8, 5, true>(a), true;
     if (t <= 16) return launch_sliced<16, 8, 4, true>(a), true;
-    if (t <= 24) return launch_sliced<24, 8, 3, true>(a), true;
-    if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+    if (t <= 24) return launch_sliced<24, kMidWarps, 3, true>(a), true;
+    if (t <= 32) return launch_sliced<32, kMidWarps, 2, true>(a), true;
     return false;
 }
 // linear_add/q8/shapes/n2048_k4096.cu (o) and n2048_k6144.cu (down)
@@ -585,8 +592,8 @@ bool add_small(const Args& a) {
         if (t <= 4) return launch_sliced<8, 8, 2, false>(a), true;
         if (t <= 8) return launch_sliced<8, 8, 2, true>(a), true;
         if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
-        if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
-        if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+        if (t <= 24) return launch_sliced<24, kMidWarps, 2, true>(a), true;
+        if (t <= 32) return launch_sliced<32, kMidWarps, 2, true>(a), true;
         if (t <= 40) return launch_sliced<40, 4, 3, true>(a), true;
         if (t <= 48) return launch_sliced<48, 4, 3, true>(a), true;
         return false;
@@ -596,7 +603,7 @@ bool add_small(const Args& a) {
     if (t <= 4) return launch_sliced<8, 8, 2, false>(a), true;
     if (t <= 8) return launch_sliced<8, 8, 2, true>(a), true;
     if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
-    if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
+    if (t <= 24) return launch_sliced<24, 4, 2, true>(a), true;
     if (t <= 32) return launch_sliced<32, 4, 2, true>(a), true;
     if (t <= 40) return launch_sliced<40, 4, 2, true>(a), true;
     if (t <= 48) return launch_sliced<48, 4, 2, true>(a), true;
@@ -620,7 +627,7 @@ bool fc_small(const Args& a) {
     if (t <= 4) return launch_sliced<8, 8, 2, false>(a), true;
     if (t <= 8) return launch_sliced<8, 8, 2, true>(a), true;
     if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
-    if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
+    if (t <= 24) return launch_sliced<24, kMidWarps, 2, true>(a), true;
     if (t <= 32) return launch_sliced<32, 4, 2, true>(a), true;
     if (t <= 40) return launch_sliced<40, 4, 2, true>(a), true;
     if (t <= 48) return launch_sliced<48, 4, 2, true>(a), true;
