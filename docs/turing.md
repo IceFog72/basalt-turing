@@ -63,10 +63,12 @@ python serve/server.py \
 
 Hardware: RTX 2060 6 GiB (`sm_75`, PCIe 3.0 x16 @ 13.1 GB/s, ~19% / ~2,040 expert slots in VRAM) + Ryzen 7 2700X (Zen+, AVX2, `pool=7`) + `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt` (MTP attached) + standalone `Q8_0` `--ple-gguf` (`--ple-io direct --kv nvfp4 --max-context 96000 --vram-reserve-mib 128`, `temperature=0.0`, SSE streaming). PolyStrata reference: [IceFog72/PolyStrata-gbnf_rtx20xx](https://github.com/IceFog72/PolyStrata-gbnf_rtx20xx) (`feature/gbnf-turing` @ `c7131e8f5`, `GSQ-RCO-Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4`, `--kv q8_0`, `--ple-direct`, `--vram-reserve-mib 256`, `STRATA_SM75_PERF=0`):
 
-| Workload | PolyStrata (MTP, `--defer-rank 4`) | basalt-turing (MTP `--spec 3`, `--route-tail-skip 4`) | basalt-turing (MTP `--spec 3`, lossless) |
+| Workload | PolyStrata (MTP, `--defer-rank 4`) | basalt-turing (`fedfb3b35`, MTP `--spec 3`, `--route-tail-skip 4`) | basalt-turing (`80e4bb341`, MTP `--spec 3`, lossless) |
 |---|---:|---:|---:|
-| Short chat (256 tok) — decode / TTFT | 59.7 tok/s / 1.29 s | **69.5 tok/s** / **0.53 s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s / 0.81 s (`dl=2.1`, `hit=67.2%`) |
-| Short JSON (512 tok) — decode / TTFT | 64.7 tok/s / 0.93 s | **78.9 tok/s** / **0.58 s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s / 0.91 s (`dl=2.3`, `hit=78.7%`) |
-| 10.5k ctx chat + 17 KB GBNF Turn 1 — prefill / decode | 457.5 / 59.1 tok/s | **1,020.7** / **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | **1,056.7** / 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
-| 11.0k ctx chat + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT / decode | 1.60 s / 61.4 tok/s | **0.83 s** / **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 0.84 s / 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+| Short chat (256 tok) — decode / TTFT | 59.7 tok/s / 1.29 s | **64.2 tok/s** / **0.57 s** (`dl=2.0`, `hit=79.1%`) | 54.0 tok/s / 0.81 s (`dl=2.1`, `hit=67.2%`) |
+| Short JSON (512 tok) — decode / TTFT | 64.7 tok/s / 0.93 s | **80.3 tok/s** / **0.58 s** (`dl=2.4`, `hit=88.4%`) | 67.7 tok/s / 0.91 s (`dl=2.3`, `hit=78.7%`) |
+| 11.4k ctx chat + 17 KB GBNF Turn 1 — prefill / decode | 457.5 / 59.1 tok/s (10.5k ctx) | **1,017.0** / **81.8 tok/s** (`dl=2.5`, `hit=88.1%`) | **1,056.7** / 62.8 tok/s (`dl=2.3`, `hit=77.1%`, 10.5k ctx) |
+| 11.9k ctx chat + 17 KB GBNF Turn 2 (11.4k KV hit) — TTFT / decode | 1.60 s / 61.4 tok/s (11.0k ctx) | **0.77 s** / **80.6 tok/s** (`dl=2.5`, `hit=88.3%`) | 0.84 s / 64.1 tok/s (`dl=2.5`, `hit=76.3%`, 11.0k ctx) |
+| 11.4k ctx chat **without GBNF** Turn 1 — prefill / decode | — | **1,031.1** / **73.7 tok/s** (`dl=2.2`, `hit=88.3%`) | — |
+| 11.9k ctx chat **without GBNF** Turn 2 — TTFT / decode | — | **0.85 s** / **73.0 tok/s** (`dl=2.2`, `hit=90.3%`) | — |
 | `basalt-bench` conv / struct / prose (DFlash2 `--spec 8`, 16k ctx) | — | 43.7 / 68.3 / 42.3 tok/s | — |

@@ -41,14 +41,14 @@ Not tested:
 ```sh
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DBASALT_TARGET_ARCH=75 \
-  -DBASALT_MODELS=qwen4exp \
+  -DCMAKE_CUDA_ARCHITECTURES=75 \
+  -DBASALT_MODELS="qwen4exp;qwen35" \
   -DBASALT_CPU_TUNE=znver1 \
   -DBASALT_CUDA_JOBS=4
 cmake --build build --target basalt basalt-bench basalt-device basalt-vision -j$(nproc)
 ```
 
-- `BASALT_TARGET_ARCH=75` defines `BASALT_TURING=1` and compiles `75-real` kernels within Turing's 64 KiB shared-memory cap.
+- `CMAKE_CUDA_ARCHITECTURES=75` (default on this fork) defines `BASALT_TURING=1` and compiles `75-real` kernels within Turing's 64 KiB shared-memory cap.
 - `BASALT_CPU_TUNE=znver1` (optional) tunes the AVX2 CPU expert kernels for Zen 1 / Zen+; omit or set to another `-mtune=` value on other CPUs.
 - Binaries land in `bin/`.
 
@@ -79,14 +79,16 @@ python serve/server.py \
 
 ## What changed for Turing and Zen+
 
-- **Turing Tensor Core & compat layer (`include/turing/`):** `turing_compat.cuh`, `turing_hmma.cuh`, `turing_nvfp4.cuh` provide `sm_75` IMMA (`mma.m8n8k16` `s8`/`u8`), HMMA (`mma.m16n8k8` `f16`), `ldmatrix`, warp-reduction fallbacks, and software FP4/FP8/BF16/TF32 helpers, plus `<= 64 KiB` smem budgets across decode/prefill kernels (`dense_tc`, `dense_sk`, `q8_mma`, `window_gemm_nvfp4`, `q5k_head`, `moe_fp4_turing`).
-- **Decode dense & MoE kernels:**
-  - Ported `dense_tc_pair` to `sm_75` with single-buffer 256-thread cooperative `uint4` loads (`<= 64 KiB` smem), eliminating GDN `qkv+z` `native_mmvq` fallbacks.
-  - Enabled `native_gu2_kernel<TG, TG, 64>` 2-row shared-grid MoE gate/up for `n_embd=2048` (`IQ2_*`/`IQ3_*`/`Q2_0`/`IQ4_XS`): **+19.6% faster** VRAM gate/up on RTX 2060 (`141.75 → 118.49 µs` in `native_grouped_parity --bench-ab gu2`).
-  - Enabled single-GPU device-planned `dec_moe` tail (`pcie=0.0%`), unlocking `--route-tail-skip`.
-  - Fused non-cluster `dec_gdn_rec` (Volta/Turing single-barrier split + norm) and `turing_bf16_mmvq_kernel` for mixed-quant packs with BF16 QSA projections.
+- **Turing Tensor Core & compat layer (`include/turing/`):** `turing_compat.cuh`, `turing_hmma.cuh`, `turing_nvfp4.cuh` provide `sm_75` IMMA (`mma.m8n8k16` `s8`/`u8`), HMMA (`mma.m16n8k8` `f16`), `ldmatrix`, warp-reduction fallbacks, and 5-instruction branchless SWAR E4M3/E2M1 helpers, plus `<= 64 KiB` smem budgets across all decode/prefill kernels.
+- **Full quantization & vision coverage across RTX 20xx (`sm_75`):**
+  - **`head_i8` / `i8p` bit-plane LM head & `i8_gemm`:** warp screen (`T<=6`), register-pipelined IMMA screen (`T=7..8`, `1.28×`), and `BK=128` 128B-swizzled `ldmatrix.x4` IMMA GEMM (`1.56–2.15×`), unblocking official NVFP4 and community STQ packs on Turing.
+  - **`NVFP4`, `MXFP8`, `MXFP4`, `STQ`/`EXL3`, `BF16`, `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K`:** `BK=64` `ldmatrix.x4` HMMA NVFP4 dense/MoE prefill (`1.47–1.61×`), HMMA `native_bf16_mmvq` (`5.6–8.8×` at `T=6..8`), `BK=128` `q8_gemm` (`19–26.1 TOP/s`), `BK=64` `e4m3_gemm` (`1.08–1.20×`), STQ FP16 prompt default, and HMMA `bf16_gemm_kernel` for `basalt-vision` (`1.36×` faster Qwen4 vision encode).
+- **Decode attention, hyper-connections, GDN & MoE:**
+  - **`--kv nvfp4` QSA attention:** SWAR `nv4_scale_pair`/`e2m1x2` + fence-free warp-private `verify_attn_nvfp4` (`2.04–3.28×` faster; faster than INT8 KV on every multi-token/sparse shape) and `1.48–1.59×` faster `G=12` chunked NVFP4 attention.
+  - **Hyper-connections:** `hc8_gr` 256-thread non-cluster down kernel (`1.94×` at `T=8`) and native HMMA `16×64×64` `hc_fp8_mix_read` (`1.30–3.30×` across `T=3..256`).
+  - **GDN & dense:** `dense_tc_pair` (`<= 64 KiB` smem), non-cluster `dec_gdn_rec` + `dec_gdn_rec_seg` + multi-slot batched GDN across all model widths (`2048/2560/3072/5120`), `native_gu2_kernel` (+19.6%), and single-GPU device-planned `dec_moe` tail (`pcie=0.0%`).
 - **MTP & Engram:** On-the-fly `hc8_adopt` fallback for attached MTP sections; `.txt` draft-vocab loader and automatic `data/draft-vocab/qwen4-mtp.txt` loading; `--ple-gguf` / `BASALT_PLE_GGUF` override.
-- **Zen 1 / Zen+ CPU offload:** Physical-core auto pool cap (`pool=7` + 1 host thread on 8c/16t instead of SMT-contended `pool=11`); 2-row activation-sharing AVX2 `row_dot2` + `row_dot2_iq2xs` (1406/1406 bit-exact frozen hash pass; `IQ2_XS` `down nt=2` +13%); `BASALT_CPU_TUNE`.
+- **Zen 1 / Zen+ CPU offload:** Physical-core auto pool cap (`pool=7` + 1 host thread on 8c/16t instead of SMT-contended `pool=11`); 2-row activation-sharing AVX2 `row_dot2` + `row_dot2_iq2xs`; `BASALT_CPU_TUNE`.
 
 Detailed technical notes and tables: [docs/turing.md](docs/turing.md).
 
@@ -96,21 +98,23 @@ Apples-to-apples greedy (`temperature=0.0`, SSE streaming) benchmark on RTX 2060
 `Qwen4-35B-A3B` (`Q8_0` engram `O_DIRECT`, 96k ctx, **both engines using MTP**):
 
 - **PolyStrata (`strata-poly`):** [IceFog72/PolyStrata-gbnf_rtx20xx](https://github.com/IceFog72/PolyStrata-gbnf_rtx20xx) (fork of `VecSzn/PolyStrata`, branch `feature/gbnf-turing` @ `c7131e8f5`), `GSQ-RCO-Q3_K_XL` GGUF, MTP `--window 2`, `--defer-rank 4` (lossy tail-skip), `--kv q8_0`, `--ple-direct`, `--vram-reserve-mib 256`, `STRATA_SM75_PERF=0`
-- **basalt-turing (`80e4bb341`, `--route-tail-skip 4`):** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3`, auto 24k draft vocab, `pool=7`, `--vram-reserve-mib 128`
+- **basalt-turing (`fedfb3b35`, `--route-tail-skip 4`):** `GSQ-RCO-IQ3_XXS.basalt` + `Q8_0` `--ple-gguf`, `--kv nvfp4`, MTP `--spec 3`, auto 24k draft vocab, `pool=7`, `--vram-reserve-mib 128`
 - **basalt-turing (`80e4bb341`, lossless):** identical to above without `--route-tail-skip` (all 8/8 routed experts evaluated)
 
 | Workload | PolyStrata (MTP, `--defer-rank 4`) | basalt-turing (MTP `--spec 3`, `--route-tail-skip 4`) | basalt-turing (MTP `--spec 3`, lossless) |
 |---|---:|---:|---:|
-| Short chat (256 tok) — decode | 59.7 tok/s (`hit=52.5%`) | **69.5 tok/s** (`dl=2.0`, `hit=80.0%`) | 54.0 tok/s (`dl=2.1`, `hit=67.2%`) |
-| Short chat — TTFT | 1.29 s | **0.53 s** | 0.81 s |
-| Short JSON (512 tok) — decode | 64.7 tok/s (`hit=64.3%`) | **78.9 tok/s** (`dl=2.3`, `hit=89.8%`) | 67.7 tok/s (`dl=2.3`, `hit=78.7%`) |
+| Short chat (256 tok) — decode | 59.7 tok/s (`hit=52.5%`) | **64.2 tok/s** (`dl=2.0`, `hit=79.1%`) | 54.0 tok/s (`dl=2.1`, `hit=67.2%`) |
+| Short chat — TTFT | 1.29 s | **0.57 s** | 0.81 s |
+| Short JSON (512 tok) — decode | 64.7 tok/s (`hit=64.3%`) | **80.3 tok/s** (`dl=2.4`, `hit=88.4%`) | 67.7 tok/s (`dl=2.3`, `hit=78.7%`) |
 | Short JSON — TTFT | 0.93 s | **0.58 s** | 0.91 s |
-| 10.5k ctx chat + 17 KB GBNF Turn 1 — prefill | 457.5 tok/s (23.06 s) | **1,020.7 tok/s** (10.40 s) | **1,056.7 tok/s** (10.07 s) |
-| 10.5k ctx chat + 17 KB GBNF Turn 1 — decode | 59.1 tok/s (`hit=59.8%`) | **76.3 tok/s** (`dl=2.3`, `hit=87.7%`) | 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
-| 11.0k ctx chat + 17 KB GBNF Turn 2 (10.5k KV hit) — TTFT | 1.60 s | **0.83 s** | 0.84 s |
-| 11.0k ctx chat + 17 KB GBNF Turn 2 — decode | 61.4 tok/s (`hit=62.3%`) | **81.3 tok/s** (`dl=2.5`, `hit=88.3%`) | 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+| 11.4k ctx chat + 17 KB GBNF Turn 1 — prefill | 457.5 tok/s (23.06 s, 10.5k ctx) | **1,017.0 tok/s** (11.27 s) | **1,056.7 tok/s** (10.07 s, 10.5k ctx) |
+| 11.4k ctx chat + 17 KB GBNF Turn 1 — decode | 59.1 tok/s (`hit=59.8%`) | **81.8 tok/s** (`dl=2.5`, `hit=88.1%`) | 62.8 tok/s (`dl=2.3`, `hit=77.1%`) |
+| 11.9k ctx chat + 17 KB GBNF Turn 2 (11.4k KV hit) — TTFT | 1.60 s (11.0k ctx) | **0.77 s** | 0.84 s (11.0k ctx) |
+| 11.9k ctx chat + 17 KB GBNF Turn 2 — decode | 61.4 tok/s (`hit=62.3%`) | **80.6 tok/s** (`dl=2.5`, `hit=88.3%`) | 64.1 tok/s (`dl=2.5`, `hit=76.3%`) |
+| 11.4k ctx chat **without GBNF** Turn 1 — prefill / decode | — | **1,031.1** / **73.7 tok/s** (`dl=2.2`, `hit=88.3%`) | — |
+| 11.9k ctx chat **without GBNF** Turn 2 — TTFT / decode | — | **0.85 s** / **73.0 tok/s** (`dl=2.2`, `hit=90.3%`) | — |
 
-With matched lossy tail-skip (`--route-tail-skip 4` vs `--defer-rank 4`), `basalt-turing` is **+16–32% faster on decode**, **2.2× faster on 10.5k prefill**, and **1.9× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`--defer-rank 4`) on JSON (+5%), 10.5k chat Turn 1 (+6% decode, 2.3× prefill), and 11.0k chat Turn 2 (+4% decode, 1.9× TTFT).
+With matched lossy tail-skip (`--route-tail-skip 4` vs `--defer-rank 4`), `basalt-turing` is **+8–38% faster on decode**, **2.2× faster on long-context prefill**, and **2.1× faster on cached TTFT**. Even in **lossless** mode (evaluating all 8/8 experts), `basalt-turing` beats PolyStrata (`--defer-rank 4`) on JSON (+5%), long-context chat Turn 1 (+6% decode, 2.3× prefill), and Turn 2 (+4% decode, 1.9× TTFT).
 
 ## Tried and dropped
 
