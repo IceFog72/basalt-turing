@@ -175,6 +175,23 @@ __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, uns
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
+__device__ __forceinline__ void mma_a_f16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                          unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const uint32_t ah[4] = {a0, a1, a2, a3};
+    basalt::turing::mma_16816_f32_f16(d, ah, wg_bf16x2_to_f16x2(b0), wg_bf16x2_to_f16x2(b1));
+#else
+    mma(d, a0, a1, a2, a3, b0, b1);
+#endif
+}
+__device__ __forceinline__ void e2m1x8_f16x2_scaled_turing(unsigned w, __half2 sc, unsigned (&h)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned f = basalt::turing::cvt_rn_f16x2_e2m1x2((w >> (8 * i)) & 0xffu);
+        const __half2 p = __hmul2(*reinterpret_cast<const __half2*>(&f), sc);
+        h[i] = *reinterpret_cast<const unsigned*>(&p);
+    }
+}
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
@@ -492,12 +509,24 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                             s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
                         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                        const unsigned sc0_u = basalt::turing::cvt_rn_f16x2_e4m3x2(s0 | (s0 << 8));
+                        const unsigned sc1_u = basalt::turing::cvt_rn_f16x2_e4m3x2(s1 | (s1 << 8));
+                        const __half2 sc0 = *reinterpret_cast<const __half2*>(&sc0_u);
+                        const __half2 sc1 = *reinterpret_cast<const __half2*>(&sc1_u);
+                        unsigned h0[8], h1[8];
+                        e2m1x8_f16x2_scaled_turing(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
+                        e2m1x8_f16x2_scaled_turing(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                        e2m1x8_f16x2_scaled_turing(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
+                        e2m1x8_f16x2_scaled_turing(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#else
                         const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
                         e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
                         e2m1x8_bf16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
                         e2m1x8_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#endif
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
                             a0[s] = h0[2 * s];
@@ -506,6 +535,17 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             a3[s] = h1[2 * s + 1];
                         }
                     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                    if constexpr (kBf16 || kQ8) {
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            a0[s] = wg_bf16x2_to_f16x2(a0[s]);
+                            a1[s] = wg_bf16x2_to_f16x2(a1[s]);
+                            a2[s] = wg_bf16x2_to_f16x2(a2[s]);
+                            a3[s] = wg_bf16x2_to_f16x2(a3[s]);
+                        }
+                    }
+#endif
                     if constexpr (NT > 4) {
 #pragma unroll
                         for (int t = 0; t < NT; ++t) {
@@ -519,7 +559,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         const unsigned xw[8] = {xa[bi][t].x, xa[bi][t].y, xa[bi][t].z, xa[bi][t].w,
                                                 xb[bi][t].x, xb[bi][t].y, xb[bi][t].z, xb[bi][t].w};
 #pragma unroll
-                        for (int s = 0; s < 4; ++s) mma(acc[mt][t], a0[s], a1[s], a2[s], a3[s], xw[2 * s], xw[2 * s + 1]);
+                        for (int s = 0; s < 4; ++s) mma_a_f16(acc[mt][t], a0[s], a1[s], a2[s], a3[s], xw[2 * s], xw[2 * s + 1]);
                     }
                     // A wide window keeps one chunk in registers. Refill a slice after its last tile.
                     if (kSlide && mt + 1 == MW && i + 1 < n) {

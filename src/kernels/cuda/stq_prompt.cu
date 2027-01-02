@@ -27,7 +27,11 @@ void check_cuda(const char* what) {
         basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
+#if defined(BASALT_TURING)
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Fp16)};
+#else
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+#endif
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -547,10 +551,12 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     validate_prompt_mat(m, M, sc);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = stq_prompt_mode();
+#if !defined(BASALT_TURING)
     if (mode == StqPromptMode::Mxfp8All) {
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
+#endif
     const bool use_wide = m.K > sc.max_e;
     if (use_wide && m.K > sc.max_f) basalt::throw_invalid("stq_prompt_gemm: K exceeds scratch");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
@@ -574,10 +580,12 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
         basalt::throw_invalid("stq_prompt_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#if !defined(BASALT_TURING)
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
         return;
     }
+#endif
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st);
 }
 
@@ -590,10 +598,12 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
         basalt::throw_invalid("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#if !defined(BASALT_TURING)
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
+#endif
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
@@ -613,10 +623,12 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         gate.K > kNormHeld * kNormThreads)
         basalt::throw_invalid("stq_prompt_norm_mlp: shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#if !defined(BASALT_TURING)
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
+#endif
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);

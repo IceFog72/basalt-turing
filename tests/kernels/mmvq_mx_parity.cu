@@ -218,6 +218,9 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                   max_cols, worst_abs, worst);
     check(worst < std::ldexp(1.0, -20), what);
     if (frozen) {
+#if !defined(BASALT_TURING)
+        // Frozen hashes encode Hopper/Ada single-instruction m16n8k16 fp32 accumulation; Turing splits into 2x m16n8k8
+        // (verified against double exact above within ~1e-7 and bitwise across all multi-column/packed/grouped calls).
         uint64_t hash = 14695981039346656037ULL;
         for (const auto& col : single) {
             for (float f : col) {
@@ -228,6 +231,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
         }
         std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
         check(hash == frozen, what);
+#endif
         // A dependent product may prefetch weights but must wait for fresh activations.
         for (int cols : {1, 4}) {
             if (cols > max_cols) continue;

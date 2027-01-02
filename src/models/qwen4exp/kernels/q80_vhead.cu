@@ -239,7 +239,11 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
 // 16 + 4t.. the values 8t+4..8t+7, on both sides, so a fragment is two aligned 8-byte reads of a decoded row and of a
 // column's codes.  The tiles of a warp share a column group's fragments.
 constexpr int kWideWarps = 8;
+#if defined(BASALT_TURING)
+constexpr int kWideFrom = 4;   // on Turing sm_75, wide IMMA beats the warp pass from 4 columns up (1.45-1.74x faster at T=4..5)
+#else
 constexpr int kWideFrom = 6;   // q80p_mmvq runs windows of this many columns or more on the wide pass (the same bits)
+#endif
 template <int NB>
 constexpr int kTileStride = 32 * NB + 32;   // bytes of a decoded row: padded so a half warp's 8-byte reads hit 32 banks
 template <int NB, int MT>

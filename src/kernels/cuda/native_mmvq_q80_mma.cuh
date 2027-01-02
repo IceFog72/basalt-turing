@@ -32,7 +32,11 @@
 #include "native_mmvq_staged.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/throw.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -55,27 +59,29 @@ namespace {
 // folds the four y in order, and the block replays the butterfly over L for every (row, column).  So every column is
 // BITWISE a one-column call's (mmvq_multi_parity checks it).  A block owns 16 rows; the first chain's weights are read
 // before pdl_wait.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+    const int ai[4] = {(int) a0, (int) a1, (int) a2, (int) a3};
+    const int bi[2] = {(int) b0, (int) b1};
+    ::basalt::turing::mma_16832_s32_s8(d, ai, bi);
+#endif
 }
-__device__ __forceinline__ void qm_copy16(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
-                 : "memory");
-}
-__device__ __forceinline__ void qm_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template<int N> __device__ __forceinline__ void qm_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
-}
+__device__ __forceinline__ void qm_copy16(void* dst, const void* src) { ptx::cp_async_ca_16(dst, src); }
+__device__ __forceinline__ void qm_commit() { ptx::cp_async_commit(); }
+template<int N> __device__ __forceinline__ void qm_wait() { ptx::cp_async_wait<N>(); }
 #endif
 struct QmA { int a0, a1, a2, a3; float da, db; };   // rows g and g + 8: ints t and 4 + t of a block, and the scales
 
 __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
                                              float* __restrict__ y, int n_in, int n_out, int ncols, int bx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int NS = 4;            // 3 stages in flight + 1 free slot -> 1 __syncthreads() per 8-block step
     constexpr int kInFlight = 3;
     constexpr int kRowBytes = 8 * (int) sizeof(Q80Block);   // 272 B = 17 * 16 B (68 words: 0 bank conflicts)
@@ -228,13 +234,14 @@ int mmvq_mma_sms() {
     }
     int v = known[dev].load(std::memory_order_acquire);
     if (v == 0) {
-        int major = 0, sms = 0;
+        int major = 0, minor = 0, sms = 0;
         cudaFuncAttributes f{};
         const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
                        cudaFuncGetAttributes(&f, native_q80_mma_kernel) == cudaSuccess;
         if (!q) (void) cudaGetLastError();
-        v = q && major >= 8 && f.ptxVersion >= 80 && sms > 0 ? sms : -1;
+        v = q && (major * 10 + minor) >= 75 && f.ptxVersion >= 75 && sms > 0 ? sms : -1;
         known[dev].store(v, std::memory_order_release);
     }
     return v > 0 ? v : 0;

@@ -31,7 +31,7 @@ template <int NTILES>
 __global__ void __launch_bounds__(256, NTILES <= 2 ? 2 : 1)
 native_q80_mma_wide_kernel(const WideQ80Block* __restrict__ w, const WideQ81Block* __restrict__ x,
                            float* __restrict__ y, int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int SLOTS = 128 * NTILES;
     extern __shared__ float s_part[];   // [32][SLOTS]
     const int wp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
@@ -145,14 +145,16 @@ int q80_wide_mma_ready() {
         std::lock_guard<std::mutex> lk(q80_wide_mutex());
         v = state[dev].load(std::memory_order_relaxed);
         if (v == 0) {
-            int major = 0, sms = 0;
+            int major = 0, minor = 0, sms = 0;
             cudaFuncAttributes f1{}, f2{}, f4{};
             const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
                             cudaFuncGetAttributes(&f1, native_q80_mma_wide_kernel<1>) == cudaSuccess &&
                             cudaFuncGetAttributes(&f2, native_q80_mma_wide_kernel<2>) == cudaSuccess &&
                             cudaFuncGetAttributes(&f4, native_q80_mma_wide_kernel<4>) == cudaSuccess &&
-                            major >= 8 && sms > 0 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && f4.ptxVersion >= 80;
+                            (major * 10 + minor) >= 75 && sms > 0 &&
+                            f1.ptxVersion >= 75 && f2.ptxVersion >= 75 && f4.ptxVersion >= 75;
             if (!ok) {
                 (void) cudaGetLastError();
                 v = -1;

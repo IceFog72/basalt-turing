@@ -49,7 +49,7 @@ __device__ __forceinline__ unsigned all_columns(unsigned word) {
 template <int K>
 __global__ void __launch_bounds__(512, 2)
 pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, float* __restrict__ y, int t_count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     __shared__ float partial[16 * 128];
     pdl_launch_dependents();
     pdl_wait();
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(128) pack_columns(const uint32_t* __restrict__
 template <int K, bool PAIRS, int WPB>
 __global__ void __launch_bounds__(WPB * 32, 16 / WPB)
 mx_packed32_kernel(const uint8_t* __restrict__ w, const Set32<K>* __restrict__ x, float* __restrict__ y, int M) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     static_assert(WPB == 8 || WPB == 16);
     constexpr int C = 32 / WPB, rb = (K / 128) * kMxBlock;
     __shared__ float partial[4 * WPB * 128];

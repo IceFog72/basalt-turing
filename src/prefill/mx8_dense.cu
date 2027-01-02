@@ -21,24 +21,364 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #if defined(BASALT_TURING)
 #include "basalt/log.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
+#include "turing/turing_compat.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
 #include <cstdlib>
+
 namespace basalt::prefill::mxfp8 {
-bool dense_fits(int64_t, const DenseOut*, int) { return false; }
-bool dense_paired_shape_fits(int64_t, int64_t, const void*) { return false; }
-bool dense_paired_fits(int64_t, const DenseOut&) { return false; }
-bool dense_relu2_fits(int64_t, const void*, int64_t, const void*) { return false; }
-void dense(const DenseOut*, int, int64_t, const void*, int64_t, bool, void*) {
-    basalt::log::error("basalt", "prefill mxfp8 dense: requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
-    std::exit(1);
+namespace {
+
+constexpr int kTuringBlkBytes = 132;   // 4 UE8M0 scales + 128 E4M3 codes
+
+__device__ __forceinline__ float turing_ue8m0(uint32_t u) {
+    const uint32_t bits = u == 0u ? 0x00400000u : (u == 0xFFu ? 0u : (u << 23));
+    return __uint_as_float(bits);
 }
-void dense_paired(const DenseOut&, int64_t, const void*, int64_t, bool, void*) {
-    basalt::log::error("basalt", "prefill mxfp8 dense_paired: requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
-    std::exit(1);
+
+__device__ __forceinline__ float turing_fast_tanh(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
 }
-void dense_relu2_mxfp8(const void*, int64_t, int64_t, const void*, int64_t, float, void*, void*) {
-    basalt::log::error("basalt", "prefill mxfp8 dense_relu2_mxfp8: requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
-    std::exit(1);
+
+__device__ __forceinline__ void turing_ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(basalt::turing::smem_u32(p)));
 }
+
+__device__ __forceinline__ void turing_ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(basalt::turing::smem_u32(p)));
+}
+
+// Turing (sm_75) native FP16 HMMA dense MXFP8 GEMM:
+// 64 tokens x 64 weight rows, BK = 32 (one MXFP8 scale block per step), 4 warps (2x2), ~10.8 KiB static smem.
+// Preserves exact block-32 K-order FP32 accumulation (matching moe_mxfp8::run and mx8_dense bit-for-bit up to FP16).
+template <bool PAIRS, bool RELU2>
+__global__ void __launch_bounds__(128) turing_mx8_dense_kernel(const uint8_t* __restrict__ a_codes,
+                                                               const uint8_t* __restrict__ a_scales,
+                                                               const uint8_t* __restrict__ w,
+                                                               void* __restrict__ dst,
+                                                               uint8_t* __restrict__ relu2_scales,
+                                                               int64_t ld_dst, int ntok, int nrows, int cols,
+                                                               int bf16, float relu2_cap) {
+    constexpr int BT = 64, BR = 64, DS = 40;
+    __shared__ __align__(16) __half sA[BT][DS];
+    __shared__ __align__(16) __half sW[BR][DS];
+    __shared__ float sAs[BT];
+    __shared__ float sWs[BR];
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int g = lane >> 2, t = lane & 3;
+    const int tok0 = (int) blockIdx.x * BT;
+    const int row0 = (int) blockIdx.y * BR;
+
+    const int a_lrow = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_lcol = (lane >> 4) * 8;
+    const int b_lrow = wn * 32 + (lane & 7);
+    const int b_lcol = ((lane >> 3) & 1) * 8;
+
+    const int nb = cols >> 5;
+    const int nkt = cols >> 7;
+    const size_t w_row_bytes = (size_t) nkt * kTuringBlkBytes;
+    const size_t pair_tile_bytes = (size_t) nb * 528;
+
+    float acc[2][4][4] = {};
+
+    for (int u = 0; u < nb; ++u) {
+        const int k0 = u << 5;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int r = idx >> 3;
+            const int g4 = idx & 7;
+            const int c4 = g4 * 4;
+            const int half16 = (g4 >> 2) * 16;
+            const int q2 = (g4 & 3) * 2;
+            uint32_t va = 0u;
+            if (tok0 + r < ntok) va = *reinterpret_cast<const uint32_t*>(a_codes + (int64_t) (tok0 + r) * cols + k0 + c4);
+            *reinterpret_cast<uint32_t*>(&sA[r][half16 + q2]) = basalt::turing::cvt_rn_f16x2_e4m3x2(va);
+            *reinterpret_cast<uint32_t*>(&sA[r][half16 + 8 + q2]) = basalt::turing::cvt_rn_f16x2_e4m3x2(va >> 16);
+        }
+        if (tid < BT) {
+            sAs[tid] = (tok0 + tid < ntok) ? turing_ue8m0(a_scales[(int64_t) (tok0 + tid) * nb + u]) : 0.0f;
+        }
+        if constexpr (PAIRS) {
+            // 4 tiles of 16 rows = 64 rows; 128 threads = 4 tiles x 32 lanes (g = lane & 7, pt = lane >> 3)
+            const int rt = tid >> 5;
+            const int pl = tid & 31;
+            const int pg = pl & 7;
+            const int pt = pl >> 3;
+            const int gr_base = row0 + rt * 16;
+            if (gr_base < nrows) {
+                const uint8_t* tile = w + (size_t) (gr_base >> 4) * pair_tile_bytes;
+                const uint32_t* word = reinterpret_cast<const uint32_t*>(tile + (size_t) u * 512) + pl;
+                const uint16_t sp = __ldg(reinterpret_cast<const uint16_t*>(tile + (size_t) nb * 512) + 8 * u + pg);
+                const uint32_t m0 = (sp & 0xFFu) == 0xFFu ? 0u : 0xFFFFu;
+                const uint32_t m1 = (sp >> 8) == 0xFFu ? 0u : 0xFFFFu;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t w_lo = __ldg(word + 64 * j);
+                    const uint32_t w_hi = __ldg(word + 64 * j + 32);
+                    const int half16 = 16 * j;
+                    const int q2 = 2 * pt;
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + pg][half16 + q2]) =
+                        basalt::turing::cvt_rn_f16x2_e4m3x2(w_lo & m0);
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + pg][half16 + 8 + q2]) =
+                        basalt::turing::cvt_rn_f16x2_e4m3x2(w_hi & m0);
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + 8 + pg][half16 + q2]) =
+                        basalt::turing::cvt_rn_f16x2_e4m3x2((w_lo >> 16) & m1);
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + 8 + pg][half16 + 8 + q2]) =
+                        basalt::turing::cvt_rn_f16x2_e4m3x2((w_hi >> 16) & m1);
+                }
+                if (pt == 0) {
+                    sWs[rt * 16 + pg] = turing_ue8m0(sp & 0xFFu);
+                    sWs[rt * 16 + 8 + pg] = turing_ue8m0(sp >> 8);
+                }
+            } else {
+                const int q2 = 2 * pt;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + pg][16 * j + q2]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + pg][16 * j + 8 + q2]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + 8 + pg][16 * j + q2]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&sW[rt * 16 + 8 + pg][16 * j + 8 + q2]) = 0u;
+                }
+                if (pt == 0) { sWs[rt * 16 + pg] = 0.0f; sWs[rt * 16 + 8 + pg] = 0.0f; }
+            }
+        } else {
+            const int blk128 = u >> 2, sub = u & 3;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = tid + i * 128;
+                const int r = idx >> 3;
+                const int g4 = idx & 7;
+                const int c4 = g4 * 4;
+                const int half16 = (g4 >> 2) * 16;
+                const int q2 = (g4 & 3) * 2;
+                uint32_t vw = 0u;
+                if (row0 + r < nrows) {
+                    const uint8_t* blk = w + (size_t) (row0 + r) * w_row_bytes + (size_t) blk128 * kTuringBlkBytes;
+                    if (__ldg(blk + sub) != 0xFFu)
+                        vw = __ldg(reinterpret_cast<const uint32_t*>(blk + 4 + sub * 32 + c4));
+                }
+                *reinterpret_cast<uint32_t*>(&sW[r][half16 + q2]) = basalt::turing::cvt_rn_f16x2_e4m3x2(vw);
+                *reinterpret_cast<uint32_t*>(&sW[r][half16 + 8 + q2]) = basalt::turing::cvt_rn_f16x2_e4m3x2(vw >> 16);
+            }
+            if (tid < BR) {
+                if (row0 + tid < nrows) {
+                    const uint8_t* blk = w + (size_t) (row0 + tid) * w_row_bytes + (size_t) blk128 * kTuringBlkBytes;
+                    sWs[tid] = turing_ue8m0(__ldg(blk + sub));
+                } else {
+                    sWs[tid] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        float blk_d[2][4][4] = {};
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            uint32_t af[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                turing_ldsm_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], &sA[a_lrow + mt * 16][kk + a_lcol]);
+#pragma unroll
+            for (int mr = 0; mr < 4; ++mr) {
+                uint32_t b0, b1;
+                turing_ldsm_x2(b0, b1, &sW[b_lrow + mr * 8][kk + b_lcol]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+                    basalt::turing::mma_16816_f32_f16(blk_d[mt][mr], af[mt], b0, b1);
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const float sa0 = sAs[wm * 32 + mt * 16 + g];
+            const float sa1 = sAs[wm * 32 + mt * 16 + g + 8];
+#pragma unroll
+            for (int mr = 0; mr < 4; ++mr) {
+                const int wr0 = wn * 32 + mr * 8 + 2 * t;
+                const float sw0 = sWs[wr0], sw1 = sWs[wr0 + 1];
+                acc[mt][mr][0] = __fmaf_rn(blk_d[mt][mr][0], sa0 * sw0, acc[mt][mr][0]);
+                acc[mt][mr][1] = __fmaf_rn(blk_d[mt][mr][1], sa0 * sw1, acc[mt][mr][1]);
+                acc[mt][mr][2] = __fmaf_rn(blk_d[mt][mr][2], sa1 * sw0, acc[mt][mr][2]);
+                acc[mt][mr][3] = __fmaf_rn(blk_d[mt][mr][3], sa1 * sw1, acc[mt][mr][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (RELU2) {
+        // Each warp covers 32 consecutive columns (row0 + wn*32 .. +31) = 1 MXFP8 block per token row.
+        const float cap = relu2_cap;
+        const bool cap16 = (cap == 16.0f);
+        const int blk = (row0 + wn * 32) >> 5;
+        auto* out_codes = static_cast<uint8_t*>(dst);
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int tk = tok0 + wm * 32 + mt * 16 + g + h * 8;
+                float v[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (int mr = 0; mr < 4; ++mr)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float x = acc[mt][mr][2 * h + e];
+                        const float c = fmaxf(cap * turing_fast_tanh(cap16 ? (x * 0.0625f) : (x / cap)), 0.0f);
+                        const float sq = c * c;
+                        v[2 * mr + e] = sq;
+                        amax = fmaxf(amax, sq);
+                    }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                float inv;
+                const uint8_t sb = block_scale(amax, inv);
+                if (tk < ntok && row0 + wn * 32 < nrows) {
+                    uint8_t* row_ptr = out_codes + (int64_t) tk * nrows + row0 + wn * 32 + 2 * t;
+#pragma unroll
+                    for (int mr = 0; mr < 4; ++mr) {
+                        const uint16_t p2 = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                            make_float2(v[2 * mr] * inv, v[2 * mr + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                        row_ptr[mr * 8 + 0] = (uint8_t) (p2 & 0xFFu);
+                        row_ptr[mr * 8 + 1] = (uint8_t) ((p2 >> 8) & 0xFFu);
+                    }
+                    if (t == 0) relu2_scales[(int64_t) tk * (nrows >> 5) + blk] = sb;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int t0 = tok0 + wm * 32 + mt * 16 + g;
+            const int t1 = t0 + 8;
+#pragma unroll
+            for (int mr = 0; mr < 4; ++mr) {
+                const int r = row0 + wn * 32 + mr * 8 + 2 * t;
+                if (r >= nrows) continue;
+                if (bf16) {
+                    auto* o = static_cast<__nv_bfloat16*>(dst);
+                    if (t0 < ntok)
+                        *reinterpret_cast<__nv_bfloat162*>(o + (int64_t) t0 * ld_dst + r) =
+                            __floats2bfloat162_rn(acc[mt][mr][0], acc[mt][mr][1]);
+                    if (t1 < ntok)
+                        *reinterpret_cast<__nv_bfloat162*>(o + (int64_t) t1 * ld_dst + r) =
+                            __floats2bfloat162_rn(acc[mt][mr][2], acc[mt][mr][3]);
+                } else {
+                    auto* o = static_cast<float*>(dst);
+                    if (t0 < ntok)
+                        *reinterpret_cast<float2*>(o + (int64_t) t0 * ld_dst + r) =
+                            make_float2(acc[mt][mr][0], acc[mt][mr][1]);
+                    if (t1 < ntok)
+                        *reinterpret_cast<float2*>(o + (int64_t) t1 * ld_dst + r) =
+                            make_float2(acc[mt][mr][2], acc[mt][mr][3]);
+                }
+            }
+        }
+    }
+}
+
+void ck_turing(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill mxfp8 dense (turing): %s: %s", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+}  // namespace
+
+bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
+    if (n < 1 || n > kDenseMaxOut || cols <= 0 || cols % 512 != 0) return false;
+    for (int i = 0; i < n; ++i) {
+        const DenseOut& o = outs[i];
+        if (o.rows <= 0 || o.rows % 128 != 0 || ((uintptr_t) o.w & 15) != 0 || ((uintptr_t) o.dst & 7) != 0 ||
+            o.ld_dst % 2 != 0 || o.ld_dst < o.rows)
+            return false;
+    }
+    return true;
+}
+
+bool dense_paired_shape_fits(int64_t cols, int64_t rows, const void* w) {
+    return cols > 0 && cols % 128 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0;
+}
+
+bool dense_paired_fits(int64_t cols, const DenseOut& o) {
+    return dense_paired_shape_fits(cols, o.rows, o.w) && ((uintptr_t) o.dst & 7) == 0 && o.ld_dst % 2 == 0 &&
+           o.ld_dst >= o.rows;
+}
+
+bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8) {
+    return cols > 0 && cols % 512 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0 &&
+           ((uintptr_t) out_mxfp8 & 15) == 0;
+}
+
+void dense(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t tokens, bool bf16, void* stream) {
+    if (tokens <= 0 || n <= 0) return;
+    if (!dense_fits(cols, outs, n) || tokens >= (int64_t) 1 << 24 || ((uintptr_t) act & 15) != 0) {
+        basalt::log::error("basalt", "prefill mxfp8 dense: %d outputs of %lld columns, %lld tokens", n, (long long) cols,
+                           (long long) tokens);
+        std::exit(1);
+    }
+    const auto* a_codes = static_cast<const uint8_t*>(act);
+    const auto* a_scales = a_codes + scale_off(tokens, cols);
+    const auto s = static_cast<cudaStream_t>(stream);
+    for (int i = 0; i < n; ++i) {
+        const DenseOut& o = outs[i];
+        const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) ((o.rows + 63) / 64));
+        turing_mx8_dense_kernel<false, false><<<grid, 128, 0, s>>>(
+            a_codes, a_scales, static_cast<const uint8_t*>(o.w), o.dst, nullptr, o.ld_dst, (int) tokens, (int) o.rows,
+            (int) cols, bf16 ? 1 : 0, 0.0f);
+    }
+    ck_turing("dense");
+}
+
+void dense_paired(const DenseOut& out, int64_t cols, const void* act, int64_t tokens, bool bf16, void* stream) {
+    if (tokens <= 0) return;
+    if (!dense_paired_fits(cols, out) || tokens >= (int64_t) 1 << 24 || ((uintptr_t) act & 15) != 0) {
+        basalt::log::error("basalt", "prefill mxfp8 dense_paired: [%lld x %lld], %lld tokens", (long long) out.rows,
+                           (long long) cols, (long long) tokens);
+        std::exit(1);
+    }
+    const auto* a_codes = static_cast<const uint8_t*>(act);
+    const auto* a_scales = a_codes + scale_off(tokens, cols);
+    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) ((out.rows + 63) / 64));
+    turing_mx8_dense_kernel<true, false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        a_codes, a_scales, static_cast<const uint8_t*>(out.w), out.dst, nullptr, out.ld_dst, (int) tokens,
+        (int) out.rows, (int) cols, bf16 ? 1 : 0, 0.0f);
+    ck_turing("dense_paired");
+}
+
+void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* act, int64_t tokens,
+                       float cap, void* out_mxfp8, void* stream) {
+    if (tokens <= 0) return;
+    if (!dense_relu2_fits(cols, w, rows, out_mxfp8) || tokens >= (int64_t) 1 << 24 || ((uintptr_t) act & 15) != 0 ||
+        !(cap > 0.0f)) {
+        basalt::log::error("basalt", "prefill mxfp8 dense_relu2_mxfp8: [%lld x %lld], %lld tokens, cap=%g",
+                           (long long) rows, (long long) cols, (long long) tokens, cap);
+        std::exit(1);
+    }
+    const auto* a_codes = static_cast<const uint8_t*>(act);
+    const auto* a_scales = a_codes + scale_off(tokens, cols);
+    auto* r2_scales = static_cast<uint8_t*>(out_mxfp8) + scale_off(tokens, rows);
+    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) ((rows + 63) / 64));
+    turing_mx8_dense_kernel<false, true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        a_codes, a_scales, static_cast<const uint8_t*>(w), out_mxfp8, r2_scales, rows, (int) tokens, (int) rows,
+        (int) cols, 0, cap);
+    ck_turing("dense_relu2_mxfp8");
+}
+
 }  // namespace basalt::prefill::mxfp8
 #else
 

@@ -277,6 +277,143 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
     }
 }
 
+// Flush one warp's disjoint chunk of rows' maximum lower edges into the histogram (lane j holds column j's).
+template <int NC>
+__device__ __forceinline__ void emit_max_warp(float (&lmax)[NC], const int* bad, int lane, VScratch* vs) {
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        if (lane == j && !bad[j] && lmax[j] > __int_as_float(0xff800000)) {
+            const float m = fminf(fmaxf(lmax[j], -1000.0f), 1000.0f);
+            const int bin = min(VHIST - 1, max(0, (int) floorf(m * VBIN) + VHIST / 2));
+            atomicAdd(&vs->hist[j][bin], 1u);
+        }
+        lmax[j] = __int_as_float(0xff800000);
+    }
+}
+
+// Warp-per-row 6-bit screen over the 32-row superblock bit planes (zero dynamic smem, no Hopper TMA): writes every
+// row's upper edge to y and computes each column's K-th lower-edge threshold in vs->thr.
+template <int NC>
+__global__ void __launch_bounds__(NT) i8p_screen_warp_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                             const int8_t* x, const float* xs, float* __restrict__ y,
+                                                             int n_out, int ld, const int* __restrict__ k,
+                                                             VScratch* __restrict__ vs) {
+    __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
+    __shared__ int off[kCols][2];   // -128 sum x + 3 sum_{x<0|x>0} x
+    __shared__ float sa[kCols];
+    __shared__ int bad[kCols];
+    __shared__ bool last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int keep = __ldg(k);
+    const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
+    i8p::Block cur[2], nxt[2];
+    if (keep != 0 && row0 < n_out) load_row<false, true>(w, row0, lane, cur);
+    pdl_wait();
+    if (keep == 0) return;
+    load_x<NC>(x, sx);
+    if (tid < NC) {
+        sa[tid] = xs[tid];
+        bad[tid] = (__float_as_uint(sa[tid]) & 0x7f800000u) == 0x7f800000u;
+    }
+    __syncthreads();
+    for (int j = warp; j < NC; j += WPB) {
+        int sum = 0, sabs = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int4 v = sx[j][h][lane + 32 * i];
+                const int vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sum = __dp4a(vv[c], 0x01010101, sum);
+                    sabs = __dp4a((int) __vabs4((unsigned) vv[c]), 0x01010101, sabs);
+                }
+            }
+        sum = __reduce_add_sync(0xffffffffu, sum);
+        sabs = __reduce_add_sync(0xffffffffu, sabs);
+        if (lane == 0) {
+            off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
+            off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
+        }
+    }
+    __syncthreads();
+    const int chunk = max(1, n_out / VTARGET);
+    int sub_cnt = 0;
+    float lmax[NC];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) lmax[j] = __int_as_float(0xff800000);
+    const int lo = lane < NC ? off[lane][0] : 0, hi = lane < NC ? off[lane][1] : 0;
+    const float sal = lane < NC ? sa[lane] : 0.0f;
+    for (int row = row0; row < n_out; row += stride) {
+        if (row + stride < n_out) load_row<false, true>(w, row + stride, lane, nxt);
+        uint32_t h[2][8];
+        i8p::hi6(cur[0], h[0]);
+        i8p::hi6(cur[1], h[1]);
+        int c = 0;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            int v = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
+            v = dot_block(h[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
+            v = __reduce_add_sync(0xffffffffu, v);
+            if (lane == j) c = v;
+        }
+        if (lane < NC) {
+            const float swr = __ldg(sw + row);
+            y[(size_t) lane * ld + row] = i8_value(4 * c + hi, sal, swr);
+            const float l = i8_value(4 * c + lo, sal, swr);
+#pragma unroll
+            for (int j = 0; j < NC; ++j)
+                if (lane == j) lmax[j] = fmaxf(lmax[j], l);
+        }
+        cur[0] = nxt[0];
+        cur[1] = nxt[1];
+        if (++sub_cnt == chunk) {
+            emit_max_warp<NC>(lmax, bad, lane, vs);
+            sub_cnt = 0;
+        }
+    }
+    if (sub_cnt > 0) emit_max_warp<NC>(lmax, bad, lane, vs);
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicInc(&vs->done, gridDim.x - 1) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const unsigned want = (unsigned) min(max(keep, 1), kI8pKeepMax);
+    for (int c = warp; c < NC; c += WPB) {
+        unsigned v[VHIST / 32], tot[VHIST / 32];
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        unsigned run = 0, row_v = 0;
+        int rw = -1;
+#pragma unroll
+        for (int i = VHIST / 32 - 1; i >= 0; --i)
+            if (rw < 0) {
+                if (run + tot[i] >= want) { rw = i; row_v = v[i]; }
+                else run += tot[i];
+            }
+        int bin = -1;
+        if (rw >= 0) {
+            unsigned suf = row_v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
+            bin = rw * 32 + 31 - __clz((int) m);
+        }
+        if (lane == 0)
+            vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
+        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+    }
+}
+
 // Flush one consumer warp's disjoint chunk of rows' maximum lower edges for column pair (2*tid4, 2*tid4+1).
 template <int NC>
 __device__ __forceinline__ void emit_max_pair(float& lmax0, float& lmax1, const int* bad, int gid, int tid4, VScratch* vs) {
@@ -625,36 +762,57 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_exact_kernel(const uint8_t* __re
 // One resident wave of each kernel: the screen's grid is sized for eight columns at every column count (its blocks, so
 // its thresholds, do not depend on the window's width), and dynamic shared-memory opt-in is cached per device.
 template <int NC>
-void grids(int& screen, int& exact, int& rows) {
+void grids(int& screen, int& exact, int& rows, bool& use_tma) {
     static std::atomic<bool> set[64];
     static int g[64][3];
+    static bool tma_ok[64];
     const int dev = opt_in_device("i8p head");
     if (!set[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!set[dev].load(std::memory_order_relaxed)) {
-            opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kScreenSmem),
-                         "i8p screen");
-            opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<kCols>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kScreenSmem),
-                         "i8p screen");
-            opt_in_check(cudaFuncSetAttribute(i8p_exact_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kExactSmem),
-                         "i8p exact");
-            int sms = 0, a = 0, e = 0, b = 0;
+            int sms = 0, major = 0, a = 0, e = 0, b = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_kernel<kCols>, kTcNT, kScreenSmem);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&e, i8p_exact_kernel<NC>, kTcNT, kExactSmem);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            bool tma = false;
+#if !defined(BASALT_TURING)
+            if (major >= 9) {
+                cudaFuncAttributes fa{};
+                if (cudaFuncGetAttributes(&fa, i8p_screen_kernel<NC>) == cudaSuccess &&
+                    fa.ptxVersion >= 90 && fa.binaryVersion >= 90) {
+                    tma = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
+            if (tma) {
+                opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kScreenSmem),
+                             "i8p screen");
+                opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<kCols>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kScreenSmem),
+                             "i8p screen");
+                opt_in_check(cudaFuncSetAttribute(i8p_exact_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kExactSmem),
+                             "i8p exact");
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_kernel<kCols>, kTcNT, kScreenSmem);
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&e, i8p_exact_kernel<NC>, kTcNT, kExactSmem);
+            } else {
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_warp_kernel<kCols>, NT, 0);
+                e = 0;
+            }
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, i8p_rows_kernel<NC>, NT, 0);
             g[dev][0] = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
             g[dev][1] = (sms > 0 ? sms : 1) * (e > 0 ? e : 1);
             g[dev][2] = (sms > 0 ? sms : 1) * (b > 0 ? b : 1);
+            tma_ok[dev] = tma;
             set[dev].store(true, std::memory_order_release);
         }
     }
     screen = g[dev][0];
     exact = g[dev][1];
     rows = g[dev][2];
+    use_tma = tma_ok[dev];
 }
 
 void check(const char* what) {
@@ -682,17 +840,23 @@ template <int NC>
 void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, const int32_t* ids, const int* k,
             VScratch* vs, cudaStream_t s) {
     int screen = 0, exact = 0, grid = 0;
-    grids<NC>(screen, exact, grid);
-    if (ids == nullptr && k == nullptr) {
+    bool use_tma = false;
+    grids<NC>(screen, exact, grid, use_tma);
+    if (ids == nullptr && k == nullptr && use_tma) {
         const int n_sb = n_rows / i8p::kSuperRows;
         const int eg = std::min(exact, std::max(n_sb, 1));
         launch_pdl(i8p_exact_kernel<NC>, dim3((unsigned) eg), dim3(kTcNT), kExactSmem, s, w, sw, x.codes, x.scales, y,
                    n_rows, ld);
         return;
     }
-    if (k != nullptr)
-        launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(kTcNT), kScreenSmem, s, w, sw, x.codes, x.scales,
-                   y, n_rows, ld, k, vs);
+    if (k != nullptr) {
+        if (use_tma)
+            launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(kTcNT), kScreenSmem, s, w, sw, x.codes,
+                       x.scales, y, n_rows, ld, k, vs);
+        else
+            launch_pdl(i8p_screen_warp_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y,
+                       n_rows, ld, k, vs);
+    }
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
     grid = (n_rows + per_block - 1) / per_block;
@@ -777,12 +941,7 @@ void need(bool ok, const char* who, int n_in, int n_out, int ncols) {
 }  // namespace
 
 bool i8p_supported(int n_in) {
-#if defined(BASALT_TURING)
-    (void) n_in;
-    return false;   // i8p screen/exact require Hopper TMA + 88 KiB dynamic smem (> 64 KiB on sm_75)
-#else
     return n_in == i8p::kIn;
-#endif
 }
 
 void i8p_pack(void* plane, int n_in, int64_t n, void* stream) {

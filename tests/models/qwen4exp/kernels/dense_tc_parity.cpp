@@ -699,18 +699,24 @@ bool i8_dispatch_check(int active_sms) {
     bool ok = true;
     for (int sms : {36, 48, 64, 65, 96, 97, 128, 129, 170, active_sms}) {
         // q I8ROW and qkv I8ROW (2048 -> 8192): must keep BM=128 at both T=32 and T=64 (never 1-CTA/SM BM=64).
+        // On Turing (64 KiB dynamic smem cap), 128x32 st4 (82 KiB) is replaced by 128x64 st2 (50 KiB).
+#if defined(BASALT_TURING)
+        constexpr int bm_q32 = 128, bn_q32 = 64, st_q32 = 2;
+#else
+        constexpr int bm_q32 = 128, bn_q32 = 32, st_q32 = 4;
+#endif
         for (int n_out : {8192}) {
-            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 16, n_out, 0, x16, sms), 128, 32, 4);
-            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, n_out, 0, x16, sms), 128, 32, 4);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 16, n_out, 0, x16, sms), bm_q32, bn_q32, st_q32);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, n_out, 0, x16, sms), bm_q32, bn_q32, st_q32);
             ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 48, n_out, 0, x16, sms), 128, 64, 2);
             ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, n_out, 0, x16, sms), 128, 64, 2);
             ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 128, n_out, 0, x16, sms), 128, 64, 2);
             ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 224, n_out, 0, x16, sms), 128, 64, 2);
         }
         // qkv+z pair (2048 -> 8192+4096) and z (2048 -> 4096)
-        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 8192, 4096, x16, sms), 128, 32, 4);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 8192, 4096, x16, sms), bm_q32, bn_q32, st_q32);
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 8192, 4096, x16, sms), 128, 64, 2);
-        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 4096, 0, x16, sms), 128, 32, 4);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 4096, 0, x16, sms), bm_q32, bn_q32, st_q32);
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 4096, 0, x16, sms), 128, 64, 2);
         // out (4096 -> 2048): 32x32 st4 on smaller SM counts at T<=64, fallback below 32*sms on larger SMs at T<=32.
         const int out32_bm = sms <= 64 ? 32 : 0;
@@ -719,8 +725,13 @@ bool i8_dispatch_check(int active_sms) {
         for (bool discrete : {false, true}) {
             for (int t : {63, 64, 65, 128, 192, 223, 224, 225, 256}) {
                 const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms, discrete);
+#if defined(BASALT_TURING)
+                ok = ok && p.rows_on_x == (discrete && t == 64);
+                if (t >= 223) ok = ok && eq(p, 64, 64, 2);
+#else
                 ok = ok && p.rows_on_x == (discrete && (t == 64 || (t == 224 && sms > 128)));
                 if (t >= 223) ok = ok && (sms > 128 ? eq(p, 128, 32, 4) : eq(p, 64, 64, 2));
+#endif
                 if (t <= 64) ok = ok && eq(p, 32, 32, 4);
             }
         }
@@ -736,7 +747,11 @@ bool i8_dispatch_check(int active_sms) {
         }
         for (int t : {129, 192, 193, 224, 256}) {
             const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);
+#if defined(BASALT_TURING)
+            ok = ok && eq(p, 64, 64, 2);
+#else
             ok = ok && (sms > (t <= 192 ? 96 : 128) ? eq(p, 128, 32, 4) : eq(p, 64, 64, 2));
+#endif
         }
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 224, 2048, 0, x4, sms), 0, 0, 0);
         // kv (2048 -> 512) and unaligned activations: fallback to dense_sk<1..8> when needed.
@@ -754,13 +769,21 @@ bool i8_dispatch_check(int active_sms) {
 }
 
 int main(int argc, char** argv) {
-    int dev = 0, major = 0;
+    int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+#if defined(BASALT_TURING)
+    if (major * 10 + minor < 75) {
+        std::printf("dense_tc needs sm_75+; skipped\n");
+        return 77;
+    }
+#else
     if (major < 9) {
         std::printf("dense_tc needs thread-block clusters; skipped\n");
         return 77;
     }
+#endif
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;

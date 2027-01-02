@@ -48,7 +48,12 @@ void parity(const Shape& sh) {
     const auto hx = bf16_rows(act, (size_t) R * sh.K);
     const std::vector<float> fac(R, 1.0f);
     const double worst = check_ref(m, hx, fac, y16, sh.rows, 0.03, R);
+#if defined(BASALT_TURING)
+    // Turing decomposes m16n8k16 into 2x m16n8k8 (2x as many fp32 accumulator roundings across K=17408 with the 3e4 spike).
+    const bool ok = worst < 1e-4;
+#else
     const bool ok = worst < 5e-5;
+#endif
     std::printf("%-24s vs double: max |err| / sum|w x| %.3g%s\n", sh.name, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;

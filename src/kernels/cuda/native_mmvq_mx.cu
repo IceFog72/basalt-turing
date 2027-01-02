@@ -36,7 +36,7 @@ using MxDeviceInfo = cuda_launch::DeviceAttrs;
 
 MxDeviceInfo device_info(cudaStream_t stream) { return cuda_launch::device_attrs(stream); }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
@@ -49,6 +49,7 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
 // blocks keep plain __ldg to avoid L2 over-fetching across high concurrent row counts.
 template <int WPB>
 __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
+#if __CUDA_ARCH__ >= 800
     if constexpr (WPB >= 16) {
         uint32_t v;
         asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
@@ -56,6 +57,9 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
     } else {
         return __ldg(reinterpret_cast<const uint32_t*>(p));
     }
+#else
+    return __ldg(reinterpret_cast<const uint32_t*>(p));
+#endif
 }
 
 /// The main loop of the packed-activation product (TY 46). A step's weights and its activations are all requested before the
@@ -158,7 +162,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
                                               const int* __restrict__ gather = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
     static_assert(STAGE == 0 || (STAGE == 1 && TY == 46 && RPB == 16 && !GATHER && !PAIRS));
@@ -596,6 +600,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
         const MxDeviceInfo dev = device_info(s);
+#if !defined(BASALT_TURING)
         if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
             if (ct == 1) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
@@ -612,6 +617,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
                 basalt::throw_runtime("native MXFP8 cp.async MMVQ launch: %s", cudaGetErrorString(e));
             return;
         }
+#endif
         const int sms = dev.sms;
         const int blocks = row_blocks * y_tiles;
         // Wave-fit warp and row-block selection from SM count and K length:
@@ -928,6 +934,7 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
     auto* q = static_cast<uint8_t*>(q_out);
     const auto s = static_cast<cudaStream_t>(stream);
     const MxDeviceInfo dev = device_info(s);
+#if !defined(BASALT_TURING)
     if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
         if (ncols <= 8)
             launch_pdl(mx_mmvq_cpasync_relu2_q8_1_kernel<1, 8, 3>, dim3((unsigned) (n_out / 32)), dim3(256), 0, s, w,
@@ -940,6 +947,9 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
             basalt::throw_runtime("native MXFP8 cp.async relu2_q8_1 launch: %s", cudaGetErrorString(e));
         return;
     }
+#else
+    (void) dev;
+#endif
 #define RELU2_GO(CT, WPB) launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, WPB, 1>, dim3((unsigned) (n_out / 32)), \
                                      dim3(64 * WPB), 0, s, w, x, q, n_in, n_out, ncols, cap)
     // two 16-row groups of 16 warps (8 below 96 blocks of K)

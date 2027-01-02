@@ -8,6 +8,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "mx_mma.cuh"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -53,11 +56,18 @@ __host__ __device__ inline size_t vlevels_bytes(int n_in, int64_t n) {
     return vtiles(n) * (size_t) v_quads(n_in) * 32 * 16;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#else
+    c[0] = c[1] = c[2] = c[3] = 0;
+    const int ai[4] = {(int) a[0], (int) a[1], (int) a[2], (int) a[3]};
+    const int bi[2] = {(int) b0, (int) b1};
+    ::basalt::turing::mma_16832_s32_s8(c, ai, bi);
+#endif
 }
 #endif
 
@@ -69,7 +79,7 @@ __device__ __forceinline__ void mx_rescore_group16(const uint8_t* __restrict__ w
                                                    const uint32_t* __restrict__ x_u32, float* __restrict__ y,
                                                    int64_t ld_y, int c0, int sc, const uint32_t* __restrict__ list,
                                                    unsigned grp, unsigned n, int tid, float* __restrict__ s_part) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int NB = N_IN / 32;
     constexpr int XWORDS = NB * 9;
     constexpr int64_t RB = (int64_t) (N_IN / 128) * kMxBlock;
@@ -207,7 +217,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
                                                                           VScratch* __restrict__ vs,
                                                                           const int* __restrict__ col_from,
                                                                           int64_t ld_y, float depth) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int XBLK = v_xblk(N_IN);
     constexpr int VQ = v_quads(N_IN);
     constexpr int WARPS = v_warps(N_IN);
@@ -388,7 +398,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
                                                                               int ncols, VScratch* __restrict__ vs,
                                                                               const int* __restrict__ col_from,
                                                                               int64_t ld_y, float depth) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int XBLK = v_xblk(N_IN);
     constexpr int VQ = v_quads(N_IN);
     constexpr int WARPS = v_warps(N_IN);

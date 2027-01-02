@@ -6,6 +6,9 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
+#if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#include "turing/turing_compat.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -18,7 +21,9 @@
 namespace basalt::prefill::i8 {
 namespace {
 
+#if !defined(BASALT_TURING)
 constexpr int BK = 128;
+#endif
 
 struct alignas(64) TmaDesc {
     unsigned long long w[16];
@@ -33,8 +38,10 @@ void ck(const char* what) {
     }
 }
 
+#if !defined(BASALT_TURING)
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+#endif
 __device__ __forceinline__ float i8_value(int acc, float sa, float swv) { return __fmul_rn(__fmul_rn((float) acc, sa), swv); }
 
 __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, float2 v, int epi) {
@@ -50,6 +57,7 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
     *o = v;
 }
 
+#if !defined(BASALT_TURING)
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
@@ -308,12 +316,132 @@ void launch_cfg(const Segment& s, int64_t w_cols, const void* act, int64_t token
     gemm_planes_kernel<C><<<(unsigned) (rt * tt), C::NT, C::SMEM, stream>>>(p);
     ck("gemm_planes");
 }
+#endif
+
+#if defined(BASALT_TURING)
+// Turing (sm_75) native INT8 tensor-core GEMM decoding i8p superblock bit planes on the fly:
+// 64 tokens x 64 rows, BK = 128 (one full i8p K-tile = 4 blocks per step), 4 warps (2x2), ~16.5 KiB static smem.
+// 4 consecutive threads per weight row read 64 B nib + 32 B top + 32 B low with 100% coalesced transactions.
+__global__ void __launch_bounds__(128) gemm_planes_turing_kernel(const int8_t* __restrict__ A,
+                                                                 const uint8_t* __restrict__ W,
+                                                                 const float* __restrict__ a_scale,
+                                                                 const float* __restrict__ w_scale,
+                                                                 void* __restrict__ dst, int64_t ld,
+                                                                 int ntok, int nrows, int epi) {
+    namespace i8p = basalt::kernels::i8p;
+    constexpr int BT = 64, BR = 64, BK_T = 128, DS = 132;
+    __shared__ __align__(16) int8_t sA[BT][DS];
+    __shared__ __align__(16) int8_t sW[BR][DS];
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int g = lane >> 2, t = lane & 3;
+    const int tok0 = (int) blockIdx.x * BT;
+    const int row0 = (int) blockIdx.y * BR;
+
+    const int wr0 = tid >> 2, wj = tid & 3;   // 4 threads/row x 32 rows/pass (2 passes = 64 rows)
+
+    int acc[2][4][4] = {};
+
+    for (int kt = 0; kt < i8p::kTiles; ++kt) {
+        const int kg = kt >> 2, kt_l = kt & 3, k0 = kt * BK_T;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int r = idx >> 3;
+            const int c16 = (idx & 7) * 16;
+            uint4 va = make_uint4(0u, 0u, 0u, 0u);
+            if (tok0 + r < ntok)
+                va = *reinterpret_cast<const uint4*>(A + (int64_t) (tok0 + r) * i8p::kIn + k0 + c16);
+            int* sap = reinterpret_cast<int*>(&sA[r][c16]);
+            sap[0] = (int) va.x; sap[1] = (int) va.y; sap[2] = (int) va.z; sap[3] = (int) va.w;
+        }
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int wr = wr0 + pass * 32;
+            const int g_row = row0 + wr;
+            uint32_t q[8] = {};
+            if (g_row < nrows) {
+                const size_t hi_base = i8p::group_hi_at(g_row, kg) + (size_t) kt_l * i8p::kTileHiBytes;
+                const size_t lo_base = i8p::group_low_at(g_row, kg) + (size_t) kt_l * i8p::kTileLowBytes;
+                i8p::Block b;
+                b.nib = __ldg(reinterpret_cast<const uint4*>(W + hi_base + wj * 16));
+                b.top = __ldg(reinterpret_cast<const uint2*>(W + hi_base + 64 + wj * 8));
+                b.low = __ldg(reinterpret_cast<const uint2*>(W + lo_base + wj * 8));
+                i8p::codes(b, q);
+            }
+            int* swp = reinterpret_cast<int*>(&sW[wr][wj * 32]);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) swp[m] = (int) q[m];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int koff = ks * 32;
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int ar = wm * 32 + mt * 16 + g;
+                const int af[4] = {
+                    *reinterpret_cast<const int*>(&sA[ar][koff + t * 4]),
+                    *reinterpret_cast<const int*>(&sA[ar + 8][koff + t * 4]),
+                    *reinterpret_cast<const int*>(&sA[ar][koff + 16 + t * 4]),
+                    *reinterpret_cast<const int*>(&sA[ar + 8][koff + 16 + t * 4]),
+                };
+#pragma unroll
+                for (int mr = 0; mr < 4; ++mr) {
+                    const int br = wn * 32 + mr * 8 + g;
+                    const int bf[2] = {
+                        *reinterpret_cast<const int*>(&sW[br][koff + t * 4]),
+                        *reinterpret_cast<const int*>(&sW[br][koff + 16 + t * 4]),
+                    };
+                    basalt::turing::mma_16832_s32_s8(acc[mt][mr], af, bf);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tk0 = tok0 + wm * 32 + mt * 16 + g;
+        const int tk1 = tk0 + 8;
+        const float sa0 = tk0 < ntok ? __ldg(a_scale + tk0) : 0.0f;
+        const float sa1 = tk1 < ntok ? __ldg(a_scale + tk1) : 0.0f;
+#pragma unroll
+        for (int mr = 0; mr < 4; ++mr) {
+            const int r = row0 + wn * 32 + mr * 8 + 2 * t;
+            if (r >= nrows) continue;
+            const float2 swv = __ldg(reinterpret_cast<const float2*>(w_scale + r));
+            if (tk0 < ntok)
+                i8_store2(dst, ld, tk0, r, make_float2(i8_value(acc[mt][mr][0], sa0, swv.x), i8_value(acc[mt][mr][1], sa0, swv.y)), epi);
+            if (tk1 < ntok)
+                i8_store2(dst, ld, tk1, r, make_float2(i8_value(acc[mt][mr][2], sa1, swv.x), i8_value(acc[mt][mr][3], sa1, swv.y)), epi);
+        }
+    }
+}
+#endif
 
 }  // namespace
 
 void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
                           cudaStream_t stream, const float* act_scales, int group) {
     namespace i8p = basalt::kernels::i8p;
+#if defined(BASALT_TURING)
+    (void) group;
+    if (w_cols != i8p::kIn || s.rows <= 0 || s.rows % i8p::kSuperRows != 0) {
+        basalt::log::error("basalt", "i8 gemm planes: unsupported shape [%lld x %lld]", (long long) s.rows, (long long) w_cols);
+        std::exit(1);
+    }
+    const float* a_sc = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
+    const float* w_sc = s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols);
+    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) ((s.rows + 63) / 64));
+    gemm_planes_turing_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const int8_t*>(act), static_cast<const uint8_t*>(s.w), a_sc, w_sc, s.dst, s.ld_dst, (int) tokens,
+        (int) s.rows, (int) epi);
+    ck("gemm_planes_turing");
+    return;
+#else
     if (w_cols != i8p::kIn || s.rows % (2 * i8p::kSuperRows) != 0) {
         basalt::log::error("basalt", "i8 gemm planes: unsupported shape [%lld x %lld]", (long long) s.rows, (long long) w_cols);
         std::exit(1);
@@ -321,6 +449,7 @@ void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int
     if (tokens <= 32) return launch_cfg<Planes32>(s, w_cols, act, tokens, epi, stream, act_scales, group);
     if (tokens <= 64) return launch_cfg<Planes64>(s, w_cols, act, tokens, epi, stream, act_scales, group);
     launch_cfg<Planes128>(s, w_cols, act, tokens, epi, stream, act_scales, group);
+#endif
 }
 
 }  // namespace basalt::prefill::i8

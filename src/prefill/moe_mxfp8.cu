@@ -21,7 +21,11 @@ constexpr int kBT = kBlockTiles * kTileTokens;   // 128 tokens per CTA
 constexpr int kBR = 128;                         // 128 weight rows per CTA (64 gate + 64 up for SWIGLU)
 constexpr int kBK = 128;                         // 128 K per stage (= 1 block_mxfp8 = 4 x k32 MMA)
 constexpr int kThreads = 256;                    // 8 warps: 2 (tokens) x 4 (weight rows)
+#if defined(BASALT_TURING)
+constexpr int kNS = 1;                           // single-stage on sm_75: 35328 B <= 48 KiB
+#else
 constexpr int kNS = 2;                           // double-buffered cp.async stages
+#endif
 constexpr int kBlockBytes = 132;                 // sizeof(block_mxfp8): 4 UE8M0 + 128 E4M3
 constexpr int kBRowStride = 144;                 // 16B-aligned staging per weight row (covers pad <= 12 + 132)
 constexpr int kACodeBytes = kBT * kBK;           // 16384 B
@@ -46,7 +50,11 @@ static_assert(kBT4 == kBlockTokensW4, "W4 block tokens must match the header's k
 constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
+#if defined(BASALT_TURING)
+constexpr int kNS4 = 1;                          // single-stage on sm_75: 22912 B -> 2 blocks/SM
+#else
 constexpr int kNS4 = 2;
+#endif
 constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 45824 B
 
 void ck(const char* what) {
@@ -97,8 +105,62 @@ template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
-    asm volatile("trap;");
+    const int lane = (int) threadIdx.x & 31;
+    const int group = lane >> 2, tig = lane & 3;
+    const unsigned sa0_u = (__shfl_sync(0xffffffffu, sfa, group << 2) >> (8 * KS)) & 0xFFu;
+    const unsigned sa1_u = (__shfl_sync(0xffffffffu, sfa, (group << 2) | 1) >> (8 * KS)) & 0xFFu;
+    unsigned sb0_u, sb1_u;
+    if constexpr (BF4) {
+        sb0_u = __shfl_sync(0xffffffffu, sfb, (2 * tig) * 4 + KS) & 0xFFu;
+        sb1_u = __shfl_sync(0xffffffffu, sfb, (2 * tig + 1) * 4 + KS) & 0xFFu;
+    } else {
+        sb0_u = (__shfl_sync(0xffffffffu, sfb, (2 * tig) * 4) >> (8 * KS)) & 0xFFu;
+        sb1_u = (__shfl_sync(0xffffffffu, sfb, (2 * tig + 1) * 4) >> (8 * KS)) & 0xFFu;
+    }
+    auto ue8m0_f = [](unsigned u) -> float {
+        const unsigned bits = u == 0u ? 0x00400000u : (u == 0xFFu ? 0u : (u << 23));
+        return __uint_as_float(bits);
+    };
+    const float sa0 = ue8m0_f(sa0_u), sa1 = ue8m0_f(sa1_u);
+    const float sb0 = ue8m0_f(sb0_u), sb1 = ue8m0_f(sb1_u);
+
+    float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t af0[4] = {
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[0]),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[1]),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[0] >> 16),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[1] >> 16),
+    };
+    uint32_t bf0_lo, bf0_hi;
+    if constexpr (BF4) {
+        bf0_lo = basalt::turing::cvt_rn_f16x2_e2m1x2(((b0 >> 2) & 0x0Fu) | ((b0 >> 6) & 0xF0u));
+        bf0_hi = basalt::turing::cvt_rn_f16x2_e2m1x2(((b0 >> 18) & 0x0Fu) | ((b0 >> 22) & 0xF0u));
+    } else {
+        bf0_lo = basalt::turing::cvt_rn_f16x2_e4m3x2(b0);
+        bf0_hi = basalt::turing::cvt_rn_f16x2_e4m3x2(b0 >> 16);
+    }
+    basalt::turing::mma_16816_f32_f16(tmp, af0, bf0_lo, bf0_hi);
+
+    const uint32_t af1[4] = {
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[2]),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[3]),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[2] >> 16),
+        basalt::turing::cvt_rn_f16x2_e4m3x2(a[3] >> 16),
+    };
+    uint32_t bf1_lo, bf1_hi;
+    if constexpr (BF4) {
+        bf1_lo = basalt::turing::cvt_rn_f16x2_e2m1x2(((b1 >> 2) & 0x0Fu) | ((b1 >> 6) & 0xF0u));
+        bf1_hi = basalt::turing::cvt_rn_f16x2_e2m1x2(((b1 >> 18) & 0x0Fu) | ((b1 >> 22) & 0xF0u));
+    } else {
+        bf1_lo = basalt::turing::cvt_rn_f16x2_e4m3x2(b1);
+        bf1_hi = basalt::turing::cvt_rn_f16x2_e4m3x2(b1 >> 16);
+    }
+    basalt::turing::mma_16816_f32_f16(tmp, af1, bf1_lo, bf1_hi);
+
+    c[0] = __fmaf_rn(tmp[0], sa0 * sb0, c[0]);
+    c[1] = __fmaf_rn(tmp[1], sa0 * sb1, c[1]);
+    c[2] = __fmaf_rn(tmp[2], sa1 * sb0, c[2]);
+    c[3] = __fmaf_rn(tmp[3], sa1 * sb1, c[3]);
 #else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
@@ -460,35 +522,51 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         b_base_mod16[r] = (CM || Sectors) ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
-    static_assert(NS == 2);
+    static_assert(NS == 1 || NS == 2);
     float acc[MT][4][4] = {};
     const int64_t w_rows_all = (int64_t) a.row_tiles * kBR;
-#pragma unroll
-    for (int s0 = 0; s0 < NS - 1; ++s0) {
-        if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first,
-                                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
-                                                        w_rows_all);
-        cp_commit();
-    }
-    // Column-major weights: stage 0's codes into its tile now; stage kt + 1's loads are in flight across stage kt's MMAs
-    // and written into the other tile after them (its last reads were before this stage's barrier, the next after the next).
     [[maybe_unused]] CmRegs cm;
-    if constexpr (CM) {
-        cm_load(cm, w_src, w_rows_all, 0, rb);
-        cm_store(cm, smem + NS * AStage);
+    if constexpr (NS == 2) {
+#pragma unroll
+        for (int s0 = 0; s0 < NS - 1; ++s0) {
+            if (s0 < nkt)
+                load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first,
+                                                            a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
+                                                            w_rows_all);
+            cp_commit();
+        }
+        // Column-major weights: stage 0's codes into its tile now; stage kt + 1's loads are in flight across stage kt's MMAs
+        // and written into the other tile after them (its last reads were before this stage's barrier, the next after the next).
+        if constexpr (CM) {
+            cm_load(cm, w_src, w_rows_all, 0, rb);
+            cm_store(cm, smem + NS * AStage);
+        }
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
-        // The same barrier covers the copies into this stage and the last reads from the other one.
-        cp_wait<0>();
-        __syncthreads();
-        if (kt + 1 < nkt) {
-            load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
+        if constexpr (NS == 1) {
+            if (kt > 0) __syncthreads();
+            load_stage<GATHER, SWIGLU, W4, CM, Sectors>(0, kt, smem, tok_s, ntiles, brow0, cnt, first,
                                                         a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
                                                         w_rows_all);
+            if constexpr (CM) {
+                cm_load(cm, w_src, w_rows_all, kt, rb);
+                cm_store(cm, smem + NS * AStage);
+            }
             cp_commit();
-            if constexpr (CM) cm_load(cm, w_src, w_rows_all, kt + 1, rb);
+            cp_wait<0>();
+            __syncthreads();
+        } else {
+            // The same barrier covers the copies into this stage and the last reads from the other one.
+            cp_wait<0>();
+            __syncthreads();
+            if (kt + 1 < nkt) {
+                load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
+                                                            a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
+                                                            w_rows_all);
+                cp_commit();
+                if constexpr (CM) cm_load(cm, w_src, w_rows_all, kt + 1, rb);
+            }
         }
 
         if (live) {
@@ -595,7 +673,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 compute.template operator()<MT>();
             }
         }
-        if constexpr (CM) {
+        if constexpr (CM && NS == 2) {
             if (kt + 1 < nkt) cm_store(cm, smem + NS * AStage + ((kt + 1) % NS) * BStage);
         }
     }
@@ -873,11 +951,6 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 }
 
 void run(const Product& p, void* stream) {
-#if defined(BASALT_TURING)
-    (void) p; (void) stream;
-    basalt::log::error("basalt", "prefill mxfp8: MXFP8 tensor-core GEMM requires Blackwell (sm_120+); unsupported on Turing (sm_75)");
-    std::exit(1);
-#else
     if (p.blocks <= 0 || p.n <= 0) return;
     if (p.down_sectors && (p.colmajor_w4 || !p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act ||
                            p.w_rows != 768 || p.w_cols != 4096)) {
@@ -987,7 +1060,6 @@ void run(const Product& p, void* stream) {
     else if (p.ids && !p.swiglu) gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
-#endif
 }
 
 }  // namespace basalt::prefill::mxfp8
