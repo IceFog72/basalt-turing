@@ -20,6 +20,9 @@
 #include "encoder_weights.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
+#if defined(BASALT_TURING)
+#include "turing/turing_hmma.cuh"
+#endif
 
 namespace basalt::vision {
 
@@ -36,6 +39,15 @@ namespace basalt::vision {
 
 namespace {
 __global__ void probe_kernel(int*) {}
+#if defined(BASALT_TURING)
+struct VisionStoreEpi {
+    float* dst;
+    int ld;
+    __device__ __forceinline__ void operator()(int m, int n, float v) const {
+        dst[(int64_t) m * ld + n] = v;
+    }
+};
+#endif
 }  // namespace
 
 bool probe_device(std::string& err) {
@@ -258,10 +270,18 @@ struct CudaEncoder::Impl {
 
     // Y[M][N] = X[M][K] . W[N][K]^T
     bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+#if defined(BASALT_TURING)
+        if (M <= 0 || N <= 0 || K <= 0) return true;
+        const dim3 grid((unsigned) ((M + 63) / 64), (unsigned) ((N + 63) / 64));
+        basalt::turing::hmma::bf16_gemm_kernel<<<grid, 128, 0, stream>>>(X, W, M, N, K, VisionStoreEpi{Y, N});
+        CK(cudaGetLastError());
+        return true;
+#else
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
+#endif
     }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;

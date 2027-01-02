@@ -7,7 +7,7 @@
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 #if defined(BASALT_TURING) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
-#include "turing/turing_compat.cuh"
+#include "turing/turing_hmma.cuh"
 #endif
 
 #include <cuda.h>
@@ -320,8 +320,8 @@ void launch_cfg(const Segment& s, int64_t w_cols, const void* act, int64_t token
 
 #if defined(BASALT_TURING)
 // Turing (sm_75) native INT8 tensor-core GEMM decoding i8p superblock bit planes on the fly:
-// 64 tokens x 64 rows, BK = 128 (one full i8p K-tile = 4 blocks per step), 4 warps (2x2), ~16.5 KiB static smem.
-// 4 consecutive threads per weight row read 64 B nib + 32 B top + 32 B low with 100% coalesced transactions.
+// 64 tokens x 64 rows, BK = 128 (one full i8p K-tile = 4 blocks per step), 4 warps (2x2), 16 KiB swizzled smem,
+// 4 consecutive threads/row coalesced loads + ldmatrix.x4 for A and 2-tile B.
 __global__ void __launch_bounds__(128) gemm_planes_turing_kernel(const int8_t* __restrict__ A,
                                                                  const uint8_t* __restrict__ W,
                                                                  const float* __restrict__ a_scale,
@@ -329,9 +329,11 @@ __global__ void __launch_bounds__(128) gemm_planes_turing_kernel(const int8_t* _
                                                                  void* __restrict__ dst, int64_t ld,
                                                                  int ntok, int nrows, int epi) {
     namespace i8p = basalt::kernels::i8p;
-    constexpr int BT = 64, BR = 64, BK_T = 128, DS = 132;
-    __shared__ __align__(16) int8_t sA[BT][DS];
-    __shared__ __align__(16) int8_t sW[BR][DS];
+    using basalt::turing::hmma::ldsm_x4;
+    using basalt::turing::hmma::swz128;
+    constexpr int BT = 64, BR = 64, BK_T = 128;
+    __shared__ __align__(16) int8_t sA[BT * BK_T];
+    __shared__ __align__(16) int8_t sW[BR * BK_T];
 
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wm = warp & 1, wn = warp >> 1;
@@ -340,6 +342,10 @@ __global__ void __launch_bounds__(128) gemm_planes_turing_kernel(const int8_t* _
     const int row0 = (int) blockIdx.y * BR;
 
     const int wr0 = tid >> 2, wj = tid & 3;   // 4 threads/row x 32 rows/pass (2 passes = 64 rows)
+    const int a_lrow = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_lcol = (lane >> 4) * 16;
+    const int b_lrow = wn * 32 + (lane & 7) + (lane >> 4) * 8;
+    const int b_lcol = ((lane >> 3) & 1) * 16;
 
     int acc[2][4][4] = {};
 
@@ -349,12 +355,11 @@ __global__ void __launch_bounds__(128) gemm_planes_turing_kernel(const int8_t* _
         for (int i = 0; i < 4; ++i) {
             const int idx = tid + i * 128;
             const int r = idx >> 3;
-            const int c16 = (idx & 7) * 16;
+            const int c16 = (idx & 7) << 4;
             uint4 va = make_uint4(0u, 0u, 0u, 0u);
             if (tok0 + r < ntok)
                 va = *reinterpret_cast<const uint4*>(A + (int64_t) (tok0 + r) * i8p::kIn + k0 + c16);
-            int* sap = reinterpret_cast<int*>(&sA[r][c16]);
-            sap[0] = (int) va.x; sap[1] = (int) va.y; sap[2] = (int) va.z; sap[3] = (int) va.w;
+            *reinterpret_cast<uint4*>(&sA[swz128(r, c16)]) = va;
         }
 #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
@@ -370,32 +375,31 @@ __global__ void __launch_bounds__(128) gemm_planes_turing_kernel(const int8_t* _
                 b.low = __ldg(reinterpret_cast<const uint2*>(W + lo_base + wj * 8));
                 i8p::codes(b, q);
             }
-            int* swp = reinterpret_cast<int*>(&sW[wr][wj * 32]);
-#pragma unroll
-            for (int m = 0; m < 8; ++m) swp[m] = (int) q[m];
+            *reinterpret_cast<uint4*>(&sW[swz128(wr, wj * 32)]) = make_uint4(q[0], q[1], q[2], q[3]);
+            *reinterpret_cast<uint4*>(&sW[swz128(wr, wj * 32 + 16)]) = make_uint4(q[4], q[5], q[6], q[7]);
         }
         __syncthreads();
 
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int koff = ks * 32;
+            int af[2][4];
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
-                const int ar = wm * 32 + mt * 16 + g;
-                const int af[4] = {
-                    *reinterpret_cast<const int*>(&sA[ar][koff + t * 4]),
-                    *reinterpret_cast<const int*>(&sA[ar + 8][koff + t * 4]),
-                    *reinterpret_cast<const int*>(&sA[ar][koff + 16 + t * 4]),
-                    *reinterpret_cast<const int*>(&sA[ar + 8][koff + 16 + t * 4]),
-                };
+                unsigned r0, r1, r2, r3;
+                ldsm_x4(r0, r1, r2, r3, &sA[swz128(a_lrow + mt * 16, koff + a_lcol)]);
+                af[mt][0] = (int) r0; af[mt][1] = (int) r1; af[mt][2] = (int) r2; af[mt][3] = (int) r3;
+            }
 #pragma unroll
-                for (int mr = 0; mr < 4; ++mr) {
-                    const int br = wn * 32 + mr * 8 + g;
-                    const int bf[2] = {
-                        *reinterpret_cast<const int*>(&sW[br][koff + t * 4]),
-                        *reinterpret_cast<const int*>(&sW[br][koff + 16 + t * 4]),
-                    };
-                    basalt::turing::mma_16832_s32_s8(acc[mt][mr], af, bf);
+            for (int mr2 = 0; mr2 < 2; ++mr2) {
+                unsigned w0, w1, w2, w3;
+                ldsm_x4(w0, w1, w2, w3, &sW[swz128(b_lrow + mr2 * 16, koff + b_lcol)]);
+                const int bf0[2] = {(int) w0, (int) w1};
+                const int bf1[2] = {(int) w2, (int) w3};
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    basalt::turing::mma_16832_s32_s8(acc[mt][2 * mr2], af[mt], bf0);
+                    basalt::turing::mma_16832_s32_s8(acc[mt][2 * mr2 + 1], af[mt], bf1);
                 }
             }
         }

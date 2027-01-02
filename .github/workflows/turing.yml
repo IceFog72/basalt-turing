@@ -1,0 +1,79 @@
+name: turing
+
+on:
+  push:
+    branches: [turing]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  pull_request:
+    branches: [turing]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: turing-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CUDA_VERSION: "13.0.2"
+
+jobs:
+  build-sm75:
+    name: Turing sm_75 (qwen4exp + qwen35 + vision)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: turing-sm75
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/turing' && 'true' || 'false' }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Configure (sm_75)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CUDA_ARCHITECTURES=75
+          -DBASALT_MODELS="qwen4exp;qwen35"
+          -DBUILD_TESTING=ON
+          -DBASALT_PYTHON_ENV=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Build engine, vision, and CPU tests
+        run: >
+          cmake --build build -j "$(nproc)" --target
+          basalt basalt-bench basalt-device basalt-vision
+          iq_avx2_test stq_pair1_parity
+
+      - name: Build GPU parity suites (compile-check on sm_75)
+        run: >
+          cmake --build build -j "$(nproc)" --target
+          i8p_head_parity mmvq_mx_parity mx_vhead_parity mx8_dense_test
+          qwen4_mx8_prefill_parity dense_tc_parity window_gemm_parity
+          q80_vhead_parity cls_encoder_parity hy4_encoder_parity pool_encoder_parity
+
+      - name: Run CPU tests
+        run: |
+          mkdir -p build/tmp
+          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
+          ./build/iq_avx2_test
+          ./build/stq_pair1_parity

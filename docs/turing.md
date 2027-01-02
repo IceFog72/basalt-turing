@@ -1,28 +1,28 @@
 # Basalt Turing (`sm_75`)
 
-Turing (`sm_75`, e.g. RTX 2060 / 2070 / 2080 / T4 / Titan RTX) + Zen 1/Zen+ AVX2 port of upstream Basalt `v0.11.0`, scoped to `qwen4exp`.
+Turing (`sm_75`, e.g. RTX 2060 / 2070 / 2080 / T4 / Titan RTX) + Zen 1/Zen+ AVX2 port of upstream Basalt `v0.11.0`, verified for `qwen4exp`, `qwen35`, and `basalt-vision`.
 
 ## Build
 
 ```sh
 cmake -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DBASALT_TARGET_ARCH=75 \
-  -DBASALT_MODELS=qwen4exp \
-  -DBASALT_CPU_TUNE=znver1 \
-  -DBASALT_CUDA_JOBS=4
+  -DCMAKE_CUDA_ARCHITECTURES=75 \
+  -DBASALT_MODELS="qwen4exp;qwen35" \
+  -DBASALT_CPU_TUNE=znver1
 ninja -C build basalt basalt-bench basalt-device basalt-vision
 ```
 
-`BASALT_TARGET_ARCH=75` defines `BASALT_TURING=1` and builds `75-real` binaries with:
+`CMAKE_CUDA_ARCHITECTURES=75` (default on this fork) defines `BASALT_TURING=1` and builds `75-real` binaries with:
 - Native Turing Tensor Cores: IMMA `mma.m8n8k16` (`s8`/`u8`), HMMA `mma.m16n8k8` (`f16`), `ldmatrix`, `movmatrix` (`include/turing/turing_compat.cuh`, `include/turing/turing_hmma.cuh`, `include/turing/turing_nvfp4.cuh`)
 - `<= 64 KiB` dynamic shared-memory budgets across all decode/prefill kernels (`dense_tc`, `dense_tc_pair`, `dense_sk`, `q8_mma`, `window_gemm_nvfp4`, `q5k_head`, `moe_fp4_turing`)
 - Full quantization format coverage on `sm_75`:
-  - **`head_i8` / `i8p` bit-plane LM head**: zero-smem warp-per-row 6-bit screen (`i8p_screen_warp_kernel`), exact warp-per-row decode (`T <= 8`), and coalesced `BK=128` Turing IMMA `gemm_planes_turing_kernel` for `T > 8` (`2.0–2.3x` faster than uncoalesced, unblocking official NVFP4 and community STQ Qwen4 packs on Turing)
+  - **`head_i8` / `i8p` bit-plane LM head & raw `i8_gemm`**: zero-smem warp-per-row 6-bit screen (`T <= 6`), zero-sync register-pipelined Turing IMMA 6-bit screen (`T=7..8`, `1.28x` faster at `T=8`), exact warp decode (`T <= 6`), and 128B-swizzled `BK=128` `ldmatrix.x4` Turing IMMA GEMM (`T >= 7`, `1.56–2.15x` faster across `T=9..144`, unblocking official NVFP4 and community STQ Qwen4 packs on Turing)
   - **`STQ` / `EXL3` dense prompt**: defaults to native FP16 HMMA (`StqPromptMode::Fp16`) on `sm_75` instead of Blackwell-only `Mxfp8All`
   - **`MXFP8` (`type 46`) & `MXFP4` decode + prefill**: Turing HMMA `native_mmvq_mx`, Turing IMMA `mx_vhead` (`3.07x` faster than `native_mxfp8_mmvq` at `T=1`), Turing HMMA `moe_mxfp8` (`kNS=1`, `2` blocks/SM for W4), and bit-exact `turing_mx8_dense_kernel` (`1.4–2.67x` faster than `moe_mxfp8`)
   - **`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K` INT8 Tensor Core wide MMVQ** + `q80_vhead` `kWideFrom=4` (`1.43–1.71x` faster at `T=4..5`)
   - **NVFP4 `window_gemm`**: direct Turing `f16x2` decode + hoisted weight conversion outside the token loop
+  - **Vision (`basalt-vision` / `--vision` for Qwen4)**: direct Turing HMMA `bf16_gemm_kernel` replacing unsupported `cublasGemmEx(CUDA_R_16BF)` (`cls_encoder_parity`, `hy4_encoder_parity`, and `pool_encoder_parity` all verified on RTX 2060)
 - Turing IMMA `dense_tc` + `dense_tc_pair` (256-thread single-buffer `uint4` cooperative loads, eliminating GDN `qkv+z` `native_mmvq` fallbacks) and `native_gu2_kernel<TG, TG, 64>` 2-row shared-grid MoE gate/up for `n_embd=2048` (+19.6% on `sm_75`)
 - Single-GPU device-planned `dec_moe` tail (`pcie=0.0%`, unlocking `--route-tail-skip`)
 - Fused non-cluster `dec_gdn_rec` (`dec_gdn_rec_split` + `dec_gdn_rec_norm`)

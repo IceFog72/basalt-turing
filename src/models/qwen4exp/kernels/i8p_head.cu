@@ -25,6 +25,11 @@
 #include <cstdlib>
 #include <mutex>
 
+namespace basalt::prefill::i8 {
+void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+                          cudaStream_t stream, const float* act_scales, int group);
+}
+
 namespace basalt::kernels {
 namespace {
 
@@ -56,6 +61,7 @@ struct VScratch {   // the screen's last block clears the histogram and the coun
 // prefill/i8_gemm's epilogue (i8_value): the int32 sum, then the token's scale, then the row's
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
 
+#if !defined(BASALT_TURING)
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
@@ -117,6 +123,7 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t by
     (void) dst; (void) src; (void) bytes; (void) b; (void) pol;
 #endif
 }
+#endif
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
@@ -171,6 +178,21 @@ __device__ __forceinline__ void load_x_tc(const int8_t* x, uint32_t (*sx)[kCols]
         *reinterpret_cast<uint4*>(&sx[b][j][4 * h]) = v;
     }
 }
+
+#if defined(BASALT_TURING)
+// XOR-swizzled activation table [block][col][word ^ col] for conflict-free Turing m16n8k32 reads in 16 KiB.
+template <int NC>
+__device__ __forceinline__ void load_x_tc_swz(const int8_t* x, uint32_t (&sx)[i8p::kBlocks][kCols][8]) {
+    for (int i = threadIdx.x; i < NC * 2 * i8p::kBlocks; i += blockDim.x) {
+        const int j = i / (2 * i8p::kBlocks), h = (i / i8p::kBlocks) % 2, b = i % i8p::kBlocks;
+        const uint4 v = *reinterpret_cast<const uint4*>(x + (size_t) j * i8p::kIn + 32 * b + 16 * h);
+        sx[b][j][(4 * h + 0) ^ j] = v.x;
+        sx[b][j][(4 * h + 1) ^ j] = v.y;
+        sx[b][j][(4 * h + 2) ^ j] = v.z;
+        sx[b][j][(4 * h + 3) ^ j] = v.w;
+    }
+}
+#endif
 
 // a block's eight words against the column's 32 codes of that block
 __device__ __forceinline__ int dot_block(const uint32_t (&w)[8], int4 a, int4 e, int s) {
@@ -759,6 +781,206 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_exact_kernel(const uint8_t* __re
 #endif
 }
 
+#if defined(BASALT_TURING)
+constexpr int kTurNT = 128, kTurWarps = 4;
+
+// 4-lane quad transpose: lane tid4 holds 4 words of block j = tid4 ordered for target lanes (0,1,2,3) -> (p=0,2,1,3);
+// after transpose, lane tid4 holds its own p-word for blocks j = 0, 1, 2, 3.
+__device__ __forceinline__ void quad_xpose_nib(uint4 nib, int tid4, uint32_t (&out)[4]) {
+    uint32_t u0 = nib.x, u1 = nib.z, u2 = nib.y, u3 = nib.w;
+    const bool o1 = (tid4 & 1) != 0;
+    const uint32_t s01 = __shfl_xor_sync(0xffffffffu, o1 ? u0 : u1, 1);
+    const uint32_t s23 = __shfl_xor_sync(0xffffffffu, o1 ? u2 : u3, 1);
+    if (o1) { u0 = s01; u2 = s23; } else { u1 = s01; u3 = s23; }
+    const bool o2 = (tid4 & 2) != 0;
+    const uint32_t t02 = __shfl_xor_sync(0xffffffffu, o2 ? u0 : u2, 2);
+    const uint32_t t13 = __shfl_xor_sync(0xffffffffu, o2 ? u1 : u3, 2);
+    if (o2) { u0 = t02; u1 = t13; } else { u2 = t02; u3 = t13; }
+    out[0] = u0; out[1] = u1; out[2] = u2; out[3] = u3;
+}
+
+// 4-lane quad distribute for 2-word planes (top / low): lanes {0,2} want .x for blocks 0..3; lanes {1,3} want .y.
+__device__ __forceinline__ void quad_xpose_pair(uint2 v, int tid4, uint32_t (&out)[4]) {
+    uint32_t a0 = v.x, a1 = v.y;
+    const bool o1 = (tid4 & 1) != 0;
+    const uint32_t s = __shfl_xor_sync(0xffffffffu, o1 ? a0 : a1, 1);
+    if (o1) a0 = s; else a1 = s;
+    const uint32_t b0 = __shfl_xor_sync(0xffffffffu, a0, 2);
+    const uint32_t b1 = __shfl_xor_sync(0xffffffffu, a1, 2);
+    if (tid4 & 2) { out[0] = b0; out[1] = b1; out[2] = a0; out[3] = a1; }
+    else { out[0] = a0; out[1] = a1; out[2] = b0; out[3] = b1; }
+}
+
+template <bool Low>
+struct TurTile {
+    uint4 na, nb;
+    uint2 ta, tb, la, lb;
+};
+
+template <bool Low>
+__device__ __forceinline__ void load_tur_tile(const uint8_t* __restrict__ w, int r_a, int r_b, int kt, int tid4,
+                                              TurTile<Low>& out) {
+    const int kg = kt >> 2, kt_l = kt & 3;
+    const size_t hia = i8p::group_hi_at(r_a, kg) + (size_t) kt_l * i8p::kTileHiBytes;
+    const size_t hib = i8p::group_hi_at(r_b, kg) + (size_t) kt_l * i8p::kTileHiBytes;
+    out.na = __ldcs(reinterpret_cast<const uint4*>(w + hia + tid4 * 16));
+    out.ta = __ldcs(reinterpret_cast<const uint2*>(w + hia + 64 + tid4 * 8));
+    out.nb = __ldcs(reinterpret_cast<const uint4*>(w + hib + tid4 * 16));
+    out.tb = __ldcs(reinterpret_cast<const uint2*>(w + hib + 64 + tid4 * 8));
+    if constexpr (Low) {
+        const size_t loa = i8p::group_low_at(r_a, kg) + (size_t) kt_l * i8p::kTileLowBytes;
+        const size_t lob = i8p::group_low_at(r_b, kg) + (size_t) kt_l * i8p::kTileLowBytes;
+        out.la = __ldcs(reinterpret_cast<const uint2*>(w + loa + tid4 * 8));
+        out.lb = __ldcs(reinterpret_cast<const uint2*>(w + lob + tid4 * 8));
+    }
+}
+
+// Turing (sm_75) zero-sync register-pipelined INT8 Tensor Core 6-bit screen pass over 1..8 columns:
+// 16 KiB static smem (sx only -> 3 CTAs/SM = 12 warps/SM), each warp owns 16 independent rows, 4 lanes/row load
+// 64B nib + 32B top coalesced per K-tile, 4x4 quad shuffle feeds mma_16832_s32_s8 with zero __syncthreads in the loop.
+template <int NC>
+__global__ void __launch_bounds__(kTurNT, 2) i8p_screen_turing_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ sw, const int8_t* x, const float* xs,
+    float* __restrict__ y, int n_out, int ld, const int* __restrict__ k, VScratch* __restrict__ vs) {
+    __shared__ __align__(16) uint32_t sx[i8p::kBlocks][kCols][8];
+    __shared__ int off[kCols][2];
+    __shared__ float sa[kCols];
+    __shared__ int bad[kCols];
+    __shared__ bool last;
+
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int keep = __ldg(k);
+    if (keep == 0) return;
+    pdl_wait();
+    load_x_tc_swz<NC>(x, sx);
+    if (tid < NC) {
+        sa[tid] = xs[tid];
+        bad[tid] = (__float_as_uint(sa[tid]) & 0x7f800000u) == 0x7f800000u;
+    }
+    __syncthreads();
+    for (int j = warp; j < NC; j += kTurWarps) {
+        int sum = 0, sabs = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int blk = lane + 32 * i;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int v = (int) sx[blk][j][c];
+                sum = __dp4a(v, 0x01010101, sum);
+                sabs = __dp4a((int) __vabs4((unsigned) v), 0x01010101, sabs);
+            }
+        }
+        sum = __reduce_add_sync(0xffffffffu, sum);
+        sabs = __reduce_add_sync(0xffffffffu, sabs);
+        if (lane == 0) {
+            off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
+            off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
+        }
+    }
+    __syncthreads();
+
+    const int gid = lane >> 2, tid4 = lane & 3;
+    const int p = ((tid4 & 1) << 1) | (tid4 >> 1);
+    const bool odd = (tid4 & 1) != 0;
+    const int col0 = 2 * tid4, col1 = col0 + 1;
+    const int lo0 = col0 < NC ? off[col0][0] : 0, hi0 = col0 < NC ? off[col0][1] : 0;
+    const int lo1 = col1 < NC ? off[col1][0] : 0, hi1 = col1 < NC ? off[col1][1] : 0;
+    const float sa0 = col0 < NC ? sa[col0] : 0.0f, sa1 = col1 < NC ? sa[col1] : 0.0f;
+
+    const int n_groups = n_out / 16;
+    const int g0 = (int) blockIdx.x * kTurWarps + warp;
+    const int gstride = (int) gridDim.x * kTurWarps;
+    const int chunk = max(1, n_groups / VTARGET);
+    int sub_cnt = 0;
+    float lmax0 = __int_as_float(0xff800000), lmax1 = __int_as_float(0xff800000);
+
+    for (int grp = g0; grp < n_groups; grp += gstride) {
+        const int r_a = grp * 16 + gid, r_b = r_a + 8;
+        int acc[4] = {0, 0, 0, 0};
+        TurTile<false> cur, nxt;
+        load_tur_tile<false>(w, r_a, r_b, 0, tid4, cur);
+#pragma unroll 1
+        for (int kt = 0; kt < i8p::kTiles; ++kt) {
+            if (kt + 1 < i8p::kTiles) load_tur_tile<false>(w, r_a, r_b, kt + 1, tid4, nxt);
+            uint32_t na[4], ta[4], nb[4], tb[4];
+            quad_xpose_nib(cur.na, tid4, na);
+            quad_xpose_pair(cur.ta, tid4, ta);
+            quad_xpose_nib(cur.nb, tid4, nb);
+            quad_xpose_pair(cur.tb, tid4, tb);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t ha0, ha1, hb0, hb1;
+                q80p::hi6(na[j], ta[j], p, ha0, ha1);
+                q80p::hi6(nb[j], tb[j], p, hb0, hb1);
+                const uint32_t exa = __shfl_xor_sync(0xffffffffu, odd ? ha0 : ha1, 1);
+                const uint32_t exb = __shfl_xor_sync(0xffffffffu, odd ? hb0 : hb1, 1);
+                const uint32_t a0 = odd ? exa : ha0, a2 = odd ? ha1 : exa;
+                const uint32_t a1 = odd ? exb : hb0, a3 = odd ? hb1 : exb;
+                const int blk = kt * 4 + j;
+                const uint32_t b0 = gid < NC ? sx[blk][gid][tid4 ^ gid] : 0u;
+                const uint32_t b1 = gid < NC ? sx[blk][gid][(4 + tid4) ^ gid] : 0u;
+                mma_s8(acc, a0, a1, a2, a3, b0, b1);
+            }
+            cur = nxt;
+        }
+        const float sw_a = __ldg(sw + r_a), sw_b = __ldg(sw + r_b);
+        if (col0 < NC) {
+            y[(size_t) col0 * ld + r_a] = i8_value(4 * acc[0] + hi0, sa0, sw_a);
+            y[(size_t) col0 * ld + r_b] = i8_value(4 * acc[2] + hi0, sa0, sw_b);
+            lmax0 = fmaxf(lmax0, fmaxf(i8_value(4 * acc[0] + lo0, sa0, sw_a), i8_value(4 * acc[2] + lo0, sa0, sw_b)));
+        }
+        if (col1 < NC) {
+            y[(size_t) col1 * ld + r_a] = i8_value(4 * acc[1] + hi1, sa1, sw_a);
+            y[(size_t) col1 * ld + r_b] = i8_value(4 * acc[3] + hi1, sa1, sw_b);
+            lmax1 = fmaxf(lmax1, fmaxf(i8_value(4 * acc[1] + lo1, sa1, sw_a), i8_value(4 * acc[3] + lo1, sa1, sw_b)));
+        }
+        if (++sub_cnt == chunk) {
+            emit_max_pair<NC>(lmax0, lmax1, bad, gid, tid4, vs);
+            sub_cnt = 0;
+        }
+    }
+    if (sub_cnt > 0) emit_max_pair<NC>(lmax0, lmax1, bad, gid, tid4, vs);
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicInc(&vs->done, gridDim.x - 1) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const unsigned want = (unsigned) min(max(keep, 1), kI8pKeepMax);
+    for (int c = warp; c < NC; c += kTurWarps) {
+        unsigned v[VHIST / 32], tot[VHIST / 32];
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        unsigned run = 0, row_v = 0;
+        int rw = -1;
+#pragma unroll
+        for (int i = VHIST / 32 - 1; i >= 0; --i)
+            if (rw < 0) {
+                if (run + tot[i] >= want) { rw = i; row_v = v[i]; }
+                else run += tot[i];
+            }
+        int bin = -1;
+        if (rw >= 0) {
+            unsigned suf = row_v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
+            bin = rw * 32 + 31 - __clz((int) m);
+        }
+        if (lane == 0)
+            vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
+        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+    }
+}
+#endif
+
 // One resident wave of each kernel: the screen's grid is sized for eight columns at every column count (its blocks, so
 // its thresholds, do not depend on the window's width), and dynamic shared-memory opt-in is cached per device.
 template <int NC>
@@ -798,7 +1020,14 @@ void grids(int& screen, int& exact, int& rows, bool& use_tma) {
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_kernel<kCols>, kTcNT, kScreenSmem);
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&e, i8p_exact_kernel<NC>, kTcNT, kExactSmem);
             } else {
+#if defined(BASALT_TURING)
+                if constexpr (NC >= 7)
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_turing_kernel<kCols>, kTurNT, 0);
+                else
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_warp_kernel<kCols>, NT, 0);
+#else
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_warp_kernel<kCols>, NT, 0);
+#endif
                 e = 0;
             }
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, i8p_rows_kernel<NC>, NT, 0);
@@ -853,9 +1082,19 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
         if (use_tma)
             launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(kTcNT), kScreenSmem, s, w, sw, x.codes,
                        x.scales, y, n_rows, ld, k, vs);
-        else
+        else {
+#if defined(BASALT_TURING)
+            if constexpr (NC >= 7)
+                launch_pdl(i8p_screen_turing_kernel<NC>, dim3((unsigned) screen), dim3(kTurNT), 0, s, w, sw, x.codes,
+                           x.scales, y, n_rows, ld, k, vs);
+            else
+                launch_pdl(i8p_screen_warp_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y,
+                           n_rows, ld, k, vs);
+#else
             launch_pdl(i8p_screen_warp_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y,
                        n_rows, ld, k, vs);
+#endif
+        }
     }
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
@@ -966,6 +1205,16 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
     need(i8p_supported(n_in) && n_out > 0 && n_out % i8p::kSuperRows == 0 && ncols >= 1 && planes && y, "i8p_head",
          n_in, n_out, ncols);
     const Act x = act_of(x_key, n_in, ncols);
+#if defined(BASALT_TURING)
+    constexpr int kExactGemmFrom = 7;
+    if (ncols >= kExactGemmFrom && ncols <= kCols) {
+        const basalt::prefill::i8::Segment seg{planes, n_out, y, n_out, row_scales(planes, n_out), true};
+        basalt::prefill::i8::gemm_planes_dispatch(seg, n_in, w8a8_act(x_key, n_in, ncols), ncols,
+                                                  basalt::prefill::i8::Epilogue::Store, (cudaStream_t) stream, x.scales, 1);
+        check("i8p_head");
+        return;
+    }
+#endif
     if (ncols <= kCols)
         launch_cols((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, n_out, nullptr, ncols, nullptr, nullptr,
                     (cudaStream_t) stream);
@@ -984,6 +1233,16 @@ void i8p_head_slice(const void* planes, int n_in, int n_out, int n_rows, const v
          "i8p_head_slice", n_in, n_rows, ncols);
     const Act x = act_of(x_key, n_in, ncols);
     const float* sw = row_scales(planes, n_out);
+#if defined(BASALT_TURING)
+    constexpr int kExactGemmFrom = 7;
+    if (ncols >= kExactGemmFrom && ncols <= kCols) {
+        const basalt::prefill::i8::Segment seg{planes, n_rows, y, ld_y, sw, true};
+        basalt::prefill::i8::gemm_planes_dispatch(seg, n_in, w8a8_act(x_key, n_in, ncols), ncols,
+                                                  basalt::prefill::i8::Epilogue::Store, (cudaStream_t) stream, x.scales, 1);
+        check("i8p_head_slice");
+        return;
+    }
+#endif
     if (ncols <= kCols)
         launch_cols((const uint8_t*) planes, sw, x, y, n_rows, ld_y, nullptr, ncols, nullptr, nullptr,
                     (cudaStream_t) stream);
