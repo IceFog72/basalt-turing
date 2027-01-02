@@ -132,7 +132,7 @@ __global__ __launch_bounds__(128) void turing_moe_nvfp4_kernel(const TuringMoeAr
     const int64_t tile_stride = (int64_t) nkt_a * kAStage;
     const int64_t tile_base = GATHER ? 0 : (int64_t) a.tile_off[j] + tp;
 
-    constexpr int BT = 64, BR = 64, BK = 32, DS = 40;
+    constexpr int BT = 64, BR = 64, BK = 64, DS = 72;
     __shared__ __align__(16) __half sA[BT][DS];
     __shared__ __align__(16) __half sW0[BR][DS];
     __shared__ __align__(16) __half sW1[SWIGLU ? BR : 1][DS];
@@ -147,14 +147,14 @@ __global__ __launch_bounds__(128) void turing_moe_nvfp4_kernel(const TuringMoeAr
 
     const int a_lrow = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
     const int a_lcol = (lane >> 4) * 8;
-    const int b_lrow = wn * 32 + (lane & 7);
+    const int b_lrow = wn * 32 + (lane & 7) + (lane >> 4) * 8;
     const int b_lcol = ((lane >> 3) & 1) * 8;
 
     float acc0[2][4][4] = {};
     float acc1[SWIGLU ? 2 : 1][SWIGLU ? 4 : 1][4] = {};
 
     const int r = tid >> 1;
-    const int k_sub = (tid & 1) * 16;
+    const int k_sub = (tid & 1) * 32;
 
     const auto load_w = [&](int w_row, int k_idx, __half* dst16) {
         const int blk = k_idx >> 6;
@@ -191,13 +191,16 @@ __global__ __launch_bounds__(128) void turing_moe_nvfp4_kernel(const TuringMoeAr
         const int k_idx = k0 + k_sub;
         if (row0_out + r < out_limit) {
             load_w(row0_out + r, k_idx, &sW0[r][k_sub]);
-            if constexpr (SWIGLU) load_w(a.half + row0_out + r, k_idx, &sW1[r][k_sub]);
-        } else {
-            *reinterpret_cast<uint4*>(&sW0[r][k_sub]) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sW0[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+            load_w(row0_out + r, k_idx + 16, &sW0[r][k_sub + 16]);
             if constexpr (SWIGLU) {
-                *reinterpret_cast<uint4*>(&sW1[r][k_sub]) = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(&sW1[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+                load_w(a.half + row0_out + r, k_idx, &sW1[r][k_sub]);
+                load_w(a.half + row0_out + r, k_idx + 16, &sW1[r][k_sub + 16]);
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                *reinterpret_cast<uint4*>(&sW0[r][k_sub + q * 8]) = make_uint4(0, 0, 0, 0);
+                if constexpr (SWIGLU) *reinterpret_cast<uint4*>(&sW1[r][k_sub + q * 8]) = make_uint4(0, 0, 0, 0);
             }
         }
 
@@ -205,9 +208,10 @@ __global__ __launch_bounds__(128) void turing_moe_nvfp4_kernel(const TuringMoeAr
         for (int term = 0; term < (TWO ? 2 : 1); ++term) {
             if (r < live_tok) {
                 load_a(r, k_idx, term, &sA[r][k_sub]);
+                load_a(r, k_idx + 16, term, &sA[r][k_sub + 16]);
             } else {
-                *reinterpret_cast<uint4*>(&sA[r][k_sub]) = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(&sA[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) *reinterpret_cast<uint4*>(&sA[r][k_sub + q * 8]) = make_uint4(0, 0, 0, 0);
             }
             __syncthreads();
 
@@ -218,15 +222,21 @@ __global__ __launch_bounds__(128) void turing_moe_nvfp4_kernel(const TuringMoeAr
                 for (int mt = 0; mt < 2; ++mt)
                     basalt::turing::hmma::ldsm_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], &sA[a_lrow + mt * 16][kk + a_lcol]);
 #pragma unroll
-                for (int mr = 0; mr < 4; ++mr) {
-                    uint32_t b0, b1;
-                    basalt::turing::hmma::ldsm_x2(b0, b1, &sW0[b_lrow + mr * 8][kk + b_lcol]);
+                for (int mr2 = 0; mr2 < 2; ++mr2) {
+                    uint32_t b0, b1, b2, b3;
+                    basalt::turing::hmma::ldsm_x4(b0, b1, b2, b3, &sW0[b_lrow + mr2 * 16][kk + b_lcol]);
 #pragma unroll
-                    for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc0[mt][mr], af[mt], b0, b1);
+                    for (int mt = 0; mt < 2; ++mt) {
+                        basalt::turing::mma_16816_f32_f16(acc0[mt][2 * mr2], af[mt], b0, b1);
+                        basalt::turing::mma_16816_f32_f16(acc0[mt][2 * mr2 + 1], af[mt], b2, b3);
+                    }
                     if constexpr (SWIGLU) {
-                        basalt::turing::hmma::ldsm_x2(b0, b1, &sW1[b_lrow + mr * 8][kk + b_lcol]);
+                        basalt::turing::hmma::ldsm_x4(b0, b1, b2, b3, &sW1[b_lrow + mr2 * 16][kk + b_lcol]);
 #pragma unroll
-                        for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc1[mt][mr], af[mt], b0, b1);
+                        for (int mt = 0; mt < 2; ++mt) {
+                            basalt::turing::mma_16816_f32_f16(acc1[mt][2 * mr2], af[mt], b0, b1);
+                            basalt::turing::mma_16816_f32_f16(acc1[mt][2 * mr2 + 1], af[mt], b2, b3);
+                        }
                     }
                 }
             }

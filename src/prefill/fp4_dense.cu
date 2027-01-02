@@ -479,7 +479,7 @@ __global__ __launch_bounds__(128) void turing_swiglu_quant_static_kernel(
     const float* gs, const float* ws0, const float* ws1,
     int ntok, int nrows, int K,
     uint8_t* q_codes, uint8_t* q_scales, float* q_gs, const float* q_g) {
-    constexpr int BT = 64, BR = 64, BK = 32, DS = 40;
+    constexpr int BT = 64, BR = 64, BK = 64, DS = 72;
     __shared__ __align__(16) __half sA[BT][DS];
     __shared__ __align__(16) __half sW0[BR][DS];
     __shared__ __align__(16) __half sW1[BR][DS];
@@ -492,53 +492,66 @@ __global__ __launch_bounds__(128) void turing_swiglu_quant_static_kernel(
 
     const int a_lrow = wm * 32 + (lane & 7) + ((lane >> 3) & 1) * 8;
     const int a_lcol = (lane >> 4) * 8;
-    const int b_lrow = wn * 32 + (lane & 7);
+    const int b_lrow = wn * 32 + (lane & 7) + (lane >> 4) * 8;
     const int b_lcol = ((lane >> 3) & 1) * 8;
 
     float acc0[2][4][4] = {};
     float acc1[2][4][4] = {};
 
     const int r = tid >> 1;
-    const int k_sub = (tid & 1) * 16;
+    const int k_sub = (tid & 1) * 32;
     const TuringActLoader load_a{a_codes, a_scales, K};
     const TuringWeightLoader load_w0{w0_codes, w0_scales, K};
     const TuringWeightLoader load_w1{w1_codes, w1_scales, K};
 
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        if (tok0 + r < ntok) load_a(tok0 + r, k0 + k_sub, &sA[r][k_sub]);
-        else {
-            *reinterpret_cast<uint4*>(&sA[r][k_sub]) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sA[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
-        }
-        if (row0 + r < nrows) {
-            load_w0(row0 + r, k0 + k_sub, &sW0[r][k_sub]);
-            load_w1(row0 + r, k0 + k_sub, &sW1[r][k_sub]);
-        } else {
-            *reinterpret_cast<uint4*>(&sW0[r][k_sub]) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sW0[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sW1[r][k_sub]) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sW1[r][k_sub + 8]) = make_uint4(0, 0, 0, 0);
-        }
-        __syncthreads();
+    if (tok0 < ntok) {
+        for (int k0 = 0; k0 < K; k0 += BK) {
+            if (tok0 + r < ntok) {
+                load_a(tok0 + r, k0 + k_sub, &sA[r][k_sub]);
+                load_a(tok0 + r, k0 + k_sub + 16, &sA[r][k_sub + 16]);
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) *reinterpret_cast<uint4*>(&sA[r][k_sub + q * 8]) = make_uint4(0, 0, 0, 0);
+            }
+            if (row0 + r < nrows) {
+                load_w0(row0 + r, k0 + k_sub, &sW0[r][k_sub]);
+                load_w0(row0 + r, k0 + k_sub + 16, &sW0[r][k_sub + 16]);
+                load_w1(row0 + r, k0 + k_sub, &sW1[r][k_sub]);
+                load_w1(row0 + r, k0 + k_sub + 16, &sW1[r][k_sub + 16]);
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    *reinterpret_cast<uint4*>(&sW0[r][k_sub + q * 8]) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&sW1[r][k_sub + q * 8]) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            __syncthreads();
 
 #pragma unroll
-        for (int kk = 0; kk < BK; kk += 16) {
-            uint32_t af[2][4];
+            for (int kk = 0; kk < BK; kk += 16) {
+                uint32_t af[2][4];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
-                basalt::turing::hmma::ldsm_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], &sA[a_lrow + mt * 16][kk + a_lcol]);
+                for (int mt = 0; mt < 2; ++mt)
+                    basalt::turing::hmma::ldsm_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], &sA[a_lrow + mt * 16][kk + a_lcol]);
 #pragma unroll
-            for (int mr = 0; mr < 4; ++mr) {
-                uint32_t b0, b1;
-                basalt::turing::hmma::ldsm_x2(b0, b1, &sW0[b_lrow + mr * 8][kk + b_lcol]);
+                for (int mr2 = 0; mr2 < 2; ++mr2) {
+                    uint32_t b0, b1, b2, b3;
+                    basalt::turing::hmma::ldsm_x4(b0, b1, b2, b3, &sW0[b_lrow + mr2 * 16][kk + b_lcol]);
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc0[mt][mr], af[mt], b0, b1);
-                basalt::turing::hmma::ldsm_x2(b0, b1, &sW1[b_lrow + mr * 8][kk + b_lcol]);
+                    for (int mt = 0; mt < 2; ++mt) {
+                        basalt::turing::mma_16816_f32_f16(acc0[mt][2 * mr2], af[mt], b0, b1);
+                        basalt::turing::mma_16816_f32_f16(acc0[mt][2 * mr2 + 1], af[mt], b2, b3);
+                    }
+                    basalt::turing::hmma::ldsm_x4(b0, b1, b2, b3, &sW1[b_lrow + mr2 * 16][kk + b_lcol]);
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) basalt::turing::mma_16816_f32_f16(acc1[mt][mr], af[mt], b0, b1);
+                    for (int mt = 0; mt < 2; ++mt) {
+                        basalt::turing::mma_16816_f32_f16(acc1[mt][2 * mr2], af[mt], b0, b1);
+                        basalt::turing::mma_16816_f32_f16(acc1[mt][2 * mr2 + 1], af[mt], b2, b3);
+                    }
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const float s0 = *ws0, s1 = *ws1;
@@ -680,7 +693,8 @@ void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, c
     const TuringWeightLoader lw1{w1_codes, w1_scales, (int) K};
     if constexpr (SWIGLU && F32) {
         if (p.q_codes) {
-            turing_swiglu_quant_static_kernel<<<grid, 128, 0, s>>>(
+            const dim3 qgrid((unsigned) ((padded(tokens) + 63) / 64), (unsigned) ((rows + 63) / 64));
+            turing_swiglu_quant_static_kernel<<<qgrid, 128, 0, s>>>(
                 a_codes, a_scales, w0_codes, w0_scales, w1_codes, w1_scales,
                 p.gs, p.ws[0], p.ws[1], (int) tokens, (int) rows, (int) K,
                 p.q_codes, p.q_scales, p.q_gs, p.q_g);

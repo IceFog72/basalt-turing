@@ -995,6 +995,13 @@ void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
 #if defined(BASALT_TURING)
     if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0 || ncols <= 0 || !weights || !x_q8_1 || !y)
         basalt::throw_invalid("native BF16 MMVQ: invalid arguments");
+    // Use native Turing HMMA Tensor Core mx_mmvq_kernel<30> whenever shape & alignment satisfy its contract
+    // (reads weights once across ncols instead of re-reading ncols times -> 4-8x faster at T=6..8).
+    if (n_out % kRowsPerBlock == 0 && (reinterpret_cast<uintptr_t>(weights) & 7u) == 0 &&
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) == 0 && (reinterpret_cast<uintptr_t>(y) & 3u) == 0) {
+        launch<30>(weights, x_q8_1, y, n_in, n_out, n_out, ncols, stream);
+        return;
+    }
     const dim3 grid((unsigned) ((n_out + 7) / 8), (unsigned) ncols);
     turing_bf16_mmvq_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint16_t*>(weights), static_cast<const uint8_t*>(x_q8_1), y, n_in, n_out, ncols);

@@ -54,7 +54,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         goto gdn_done;
     }
     using basalt::models::qwen4exp::Proj;
+#if defined(BASALT_TURING)
+    // Turing lacks Hopper thread-block clusters (dec_gdn_rec_seg); always use non-cluster dec_gdn_gates +
+    // dec_gdn_rec_seg_split for multi-slot batch windows across all model widths (2048/2560/3072/4096).
+    if (v_.batch_rec_ || touched_gdn(l)) {
+#else
     if (v_.batch_rec_ ? batch_gdn_in_place(N) || adapted : touched_gdn(l)) {
+#endif
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&

@@ -768,10 +768,17 @@ void test_store_bf16(std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
+#if defined(BASALT_TURING)
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major * 10 + prop.minor < 75) {
+        std::printf("SKIP: requires Turing (sm_75+)\n");
+        return 77;
+    }
+#else
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
         std::printf("SKIP: requires Blackwell (sm_120+)\n");
         return 77;
     }
+#endif
     std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     std::mt19937 rng(42);
     test_case(rng, 1, 18, 64, false);

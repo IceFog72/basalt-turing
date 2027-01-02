@@ -5,7 +5,72 @@
 namespace basalt::kernels {
 
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
-#if !defined(BASALT_TURING)
+#if defined(BASALT_TURING)
+namespace {
+// Non-cluster segmented recurrence + gated norm for Turing (sm_75): matches rec_seg_kernel bitwise across all widths.
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_seg_turing_kernel(const DecRecArgs a0, const SegRow* rows,
+                                                           size_t state_off, const SegDst* dst,
+                                                           size_t off_c, size_t off_hv,
+                                                           float* o_scratch, int max_n) {
+    const SegRow r = rows[blockIdx.y];
+    if (r.j != 0) return;
+    __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
+    DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
+    a.o = o_scratch + (size_t) blockIdx.y * (size_t) max_n * (size_t) S * (size_t) a.h_v;
+    rec_block<MAXT, NJ, true>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
+
+__global__ void __launch_bounds__(128) rec_seg_norm_turing_kernel(const DecRecArgs a0, const SegRow* rows,
+                                                                  size_t state_off, const SegDst* dst,
+                                                                  size_t off_c, size_t off_hv,
+                                                                  const float* o_scratch, int max_n) {
+    const SegRow r = rows[blockIdx.y];
+    if (r.j != 0) return;
+    const int w = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int nvl = a0.h_v;
+    if (w >= r.n * nvl) return;
+    const int t = w / nvl, head = w % nvl;
+    DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
+    const size_t vd = (size_t) S * (size_t) nvl;
+    const float* o_row = o_scratch + ((size_t) blockIdx.y * (size_t) max_n + (size_t) t) * vd + (size_t) head * S + lane;
+    float oc[4], q[4];
+#pragma unroll
+    for (int rank = 0; rank < 4; ++rank) oc[rank] = o_row[32 * rank];
+#pragma unroll
+    for (int rank = 0; rank < 4; ++rank) q[rank] = sq32(oc[rank]);
+    const float ss = q[0] + q[1] + q[2] + q[3];
+#pragma unroll
+    for (int rank = 0; rank < 4; ++rank)
+        norm_q8(a, t, head, nvl, rank, lane, oc[rank], ss, a.gamma[32 * rank + lane],
+                a.z[(size_t) t * vd + (size_t) head * S + 32 * rank + lane]);
+}
+}  // namespace
+template<int MAXT, int NJ> struct SegTuringK { static constexpr auto f = rec_seg_turing_kernel<MAXT, NJ>; };
+
+static float* turing_rec_seg_scratch(size_t floats, cudaStream_t s) {
+    static float* buf = nullptr;
+    static size_t cap = 0;
+    if (floats <= cap) return buf;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(s, &st);
+    const bool capturing = st != cudaStreamCaptureStatusNone;
+    if (!capturing && buf) {
+        cudaStreamSynchronize(s);
+        cudaFree(buf);
+    }
+    cap = std::max(floats * 2, (size_t) 1 << 19);
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    const cudaError_t e = cudaMalloc(&buf, cap * sizeof(float));
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg (turing): scratch allocation failed (%s)", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return buf;
+}
+#else
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 #endif
 
@@ -17,13 +82,17 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
-#if defined(BASALT_TURING)
-    (void) state_off; (void) stream; (void) dst; (void) off_c; (void) off_hv;
-    basalt::log::error("basalt", "dec_gdn_rec_seg: cluster kernel unavailable on Turing (sm_75); use dec_gdn_rec_seg_split");
-    std::exit(1);
-#else
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#if defined(BASALT_TURING)
+    float* o_scratch = turing_rec_seg_scratch((size_t) n_rows * (size_t) max_n * (size_t) a.h_v * S, s);
+    by_width<SegTuringK>(a.n_embd, max_n, [&](auto k) {
+        launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, o_scratch, max_n);
+    });
+    const dim3 ngrid((unsigned) ((max_n * a.h_v + 3) / 4), (unsigned) n_rows);
+    launch_pdl(rec_seg_norm_turing_kernel, ngrid, dim3(128), 0, s, a, rows, state_off, dst, off_c, off_hv, o_scratch, max_n);
+    check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
+#else
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
 #endif

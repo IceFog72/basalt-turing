@@ -27,7 +27,8 @@ constexpr int MAX_HC = 4;
 constexpr int MAX_LR = 512;
 constexpr int G8 = 32;
 constexpr int DOWN_ROWS = 4;      // rows per cluster (even)
-constexpr int DOWN_THREADS = 256;   // two halves of one stream's columns
+[[maybe_unused]] constexpr int DOWN_THREADS = 256;   // two halves of one stream's columns
+constexpr int DOWN_THREADS_SINGLE = 64;   // 64 * MAX_HC = 256 threads/CTA: avoids 1024-thread 64-reg spill on sm_75
 constexpr int UP_THREADS = 256;
 
 struct Hc8Gr {
@@ -91,11 +92,12 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // partials in the cluster's shared memory, scaling each stream's by its rsqrt.  So each CTA moves one stream's
 // activations once, and nothing goes through global memory or atomics.  A thread takes 4-column slices, consecutive
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
-// On Turing (sm_75, no thread-block clusters), hc8_down_single_kernel runs all MAX_HC stream groups in one 1024-thread
-// CTA with the exact same arithmetic and shared partials.
+// On Turing (sm_75, no thread-block clusters), hc8_down_single_kernel runs all MAX_HC stream groups in one
+// DOWN_THREADS_SINGLE * MAX_HC (256-thread) CTA with the exact same arithmetic and shared partials without spilling.
 template <int TT>
 __device__ void hc8_down_single(const Hc8Gr& p, int grp) {
-    constexpr int NW = DOWN_THREADS / 32;
+    constexpr int DT = DOWN_THREADS_SINGLE;
+    constexpr int NW = DT / 32;
     __shared__ float red[MAX_HC][NW][DOWN_ROWS + 1][TT];
     __shared__ float part[MAX_HC][DOWN_ROWS + 1][TT];
     const int tid = threadIdx.x, c = threadIdx.y;
@@ -117,7 +119,7 @@ __device__ void hc8_down_single(const Hc8Gr& p, int grp) {
         for (int r = 0; r <= DOWN_ROWS; ++r) acc[r][t] = 0.0f;
     }
     if (c < p.hc) {
-        for (int sl = tid; sl < ns; sl += DOWN_THREADS) {
+        for (int sl = tid; sl < ns; sl += DT) {
             const int cn = 4 * sl, col0 = c * p.n + cn, g = col0 / G8;
             const float4 wn = *reinterpret_cast<const float4*>(p.w_norm + col0);
             float wq[DOWN_ROWS][4];
@@ -160,18 +162,25 @@ __device__ void hc8_down_single(const Hc8Gr& p, int grp) {
         constexpr int S1 = 5 - log2_of(P1), S2 = 5 - log2_of(P2);
         const float t1 = warp_reduce_scatter<P1>(v1, lane), t2 = warp_reduce_scatter<P2>(v2, lane);
         const int i1 = lane >> S1, i2 = lane >> S2;
+    if constexpr (NW == 1) {
+        if ((lane & ((1 << S1) - 1)) == 0 && i1 < DOWN_ROWS * TT) part[c][i1 / TT][i1 % TT] = t1;
+        if ((lane & ((1 << S2) - 1)) == 0 && i2 < TT) part[c][DOWN_ROWS][i2] = t2;
+    } else {
         if ((lane & ((1 << S1) - 1)) == 0 && i1 < DOWN_ROWS * TT) red[c][warp][i1 / TT][i1 % TT] = t1;
         if ((lane & ((1 << S2) - 1)) == 0 && i2 < TT) red[c][warp][DOWN_ROWS][i2] = t2;
     }
-    __syncthreads();
-    if (tid < (DOWN_ROWS + 1) * TT) {
-        const int r = tid / TT, t = tid % TT;
-        float v = 0.0f;
-        for (int w = 0; w < NW; ++w) v += red[c][w][r][t];
-        part[c][r][t] = v;
     }
     __syncthreads();
-    for (int i = tid; i < DOWN_ROWS * TT; i += DOWN_THREADS) {
+    if constexpr (NW > 1) {
+        for (int idx = tid; idx < (DOWN_ROWS + 1) * TT; idx += DT) {
+            const int r = idx / TT, t = idx % TT;
+            float v = 0.0f;
+            for (int w = 0; w < NW; ++w) v += red[c][w][r][t];
+            part[c][r][t] = v;
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i < DOWN_ROWS * TT; i += DT) {
         const int r = i / TT, t = i % TT, k = grp * DOWN_ROWS + r;
         if (r % MAX_HC != c || k >= nrows) continue;
         float v = 0.0f;
@@ -189,7 +198,7 @@ __device__ void hc8_down_single(const Hc8Gr& p, int grp) {
         p.rs[t0 + tid][c] = rsqrtf(part[c][DOWN_ROWS][tid] / (float) p.n + p.eps);
 }
 template <int TT>
-__global__ void __launch_bounds__(DOWN_THREADS * MAX_HC) hc8_down_single_kernel(Hc8Gr p) {
+__global__ void __launch_bounds__(DOWN_THREADS_SINGLE * MAX_HC) hc8_down_single_kernel(Hc8Gr p) {
     hc8_down_single<TT>(p, blockIdx.y);
 }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
@@ -459,7 +468,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     const int full = n_tok / TILE, rest = n_tok % TILE;
 #if defined(BASALT_TURING)
     const auto launch_down = [&](auto fn_single, unsigned z) {
-        fn_single<<<dim3(1u, rows, z), dim3(DOWN_THREADS, (unsigned) MAX_HC), 0, st>>>(p);
+        fn_single<<<dim3(1u, rows, z), dim3(DOWN_THREADS_SINGLE, (unsigned) MAX_HC), 0, st>>>(p);
     };
     if (full > 0) {
         p.t_base = 0;
@@ -489,7 +498,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         if (kUseCluster)
             fn_cluster<<<dim3((unsigned) MAX_HC, rows, z), DOWN_THREADS, 0, st>>>(p);
         else
-            fn_single<<<dim3(1u, rows, z), dim3(DOWN_THREADS, (unsigned) MAX_HC), 0, st>>>(p);
+            fn_single<<<dim3(1u, rows, z), dim3(DOWN_THREADS_SINGLE, (unsigned) MAX_HC), 0, st>>>(p);
     };
     if (full > 0) {
         p.t_base = 0;
